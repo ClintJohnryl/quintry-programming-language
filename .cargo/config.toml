@@ -1,0 +1,16 @@
+# This machine currently has no system C toolchain (no cc/ld), and sudo needs
+# a password. Builds therefore use the self-contained musl target with the
+# rust-lld that ships with rustup, instead of the host gcc.
+#
+# Requirements for this setup:
+#   rustup target add x86_64-unknown-linux-musl
+#   rust-lld available on PATH (it lives in the rustup toolchain's rustlib bin)
+#
+# Once `build-essential` is installed, delete the [build] section (or this
+# whole file) and builds will use the native glibc target again.
+[target.x86_64-unknown-linux-musl]
+linker = "rust-lld"
+rustflags = ["-Clink-self-contained=yes"]
+
+[build]
+target = "x86_64-unknown-linux-musl"

@@ -1,0 +1,9 @@
+== tokens ==
+Fn "fn" 2:1-2:3
+Ident "main" 2:4-2:8
+LParen "(" 2:8-2:9
+RParen ")" 2:9-2:10
+LBrace "{" 2:11-2:12
+RBrace "}" 4:1-4:2
+Eof "" 6:1-6:1
+== diagnostics ==

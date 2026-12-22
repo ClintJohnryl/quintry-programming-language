@@ -1,0 +1,176 @@
+# Quintry Implementation Plan
+
+**Status:** Proposal v0.1, awaiting architectural approval.
+**Date:** 2026-12-23.
+
+This document covers steps 1-9 of the specification's immediate assignment: environment audit, project structure, backend research, dependencies, milestones, risks, and the open decisions that need approval. Grammar, type system, and IR proposals live in [DESIGN.md](DESIGN.md).
+
+## 1. Environment audit
+
+| Item | Finding |
+| --- | --- |
+| OS | WSL2, Linux 6.6, x86_64 |
+| CPUs | 8 |
+| Disk | ~954 GB free on `/` |
+| git | 2.53.0 |
+| Rust | 1.100.1 (stable, installed via rustup during this session) |
+| C toolchain | **missing** (no `cc`, `gcc`, `clang`, `ld`) |
+| LLVM | missing |
+| wasmtime | missing |
+| sudo | available but requires a password |
+
+Consequences:
+
+- `cargo check` works today; `cargo build`/`cargo test` of anything that links a binary needs a linker.
+- Native linking needs `build-essential` (or `gcc` + `binutils`) installed with sudo by the user.
+- An LLVM backend would additionally need LLVM development packages; a Cranelift backend does not.
+- Until a linker is available, we can still design, write code, and type-check it, but we cannot honestly claim anything "works" (spec principle 10).
+
+## 2. Project structure
+
+Current state:
+
+```text
+quintry/
+├── Cargo.toml              # workspace
+├── .cargo/config.toml       # musl + rust-lld workaround (no system cc/ld yet)
+├── rust-toolchain.toml
+├── README.md
+├── docs/
+│   ├── SPEC.md
+│   ├── PLAN.md
+│   ├── DESIGN.md
+│   └── GRAMMAR.md          # finalized initial grammar
+└── crates/
+    └── qsc/
+        ├── src/
+        │   ├── main.rs     # `quintry` CLI
+        │   ├── lib.rs
+        │   ├── diag.rs     # spans, diagnostics, line/column index
+        │   └── lexer.rs    # lexer + unit tests
+        └── tests/
+            ├── lexer_golden.rs
+            └── golden/lexer/   # .q fixtures + blessed .golden output
+```
+
+Proposed after approval:
+
+```text
+quintry/
+├── Cargo.toml              # workspace
+├── crates/
+│   ├── qsc/                # compiler: lexer → parser → HIR → MIR → typeck/borrowck → codegen
+│   │   └── src/
+│   │       ├── main.rs     # `q` CLI
+│   │       ├── lib.rs
+│   │       ├── diag.rs     # structured diagnostics (human + JSON renderers)
+│   │       ├── lexer/
+│   │       ├── parser/
+│   │       ├── ast/
+│   │       ├── hir/
+│   │       ├── mir/
+│   │       ├── typeck/
+│   │       ├── borrowck/
+│   │       └── codegen/
+│   └── qpt/                # trusted proof kernel: zero dependencies, no unsafe
+├── examples/               # .q programs used by end-to-end tests
+├── tests/                  # integration tests
+└── docs/
+```
+
+Rationale:
+
+- **One compiler crate first.** Module boundaries are cheap to move later; premature crate splits slow builds and force API decisions too early. The spec explicitly warns against empty abstractions.
+- **`qpt` is split out from day one of its existence** because the trusted kernel must be dependency-free and independently auditable. It is not created until phase 4 (no empty crate).
+- `qre` starts as a module of `qsc` (it consumes compiler diagnostics); split it out only if it grows an independent API.
+- Backend implementations live behind a small trait so Cranelift and LLVM can coexist later.
+
+## 3. Compiler backend research
+
+| Option | Pros | Cons |
+| --- | --- | --- |
+| **Cranelift** (`cranelift-codegen`, pure Rust) | fast compilation, easy to embed, JIT for tests, no system deps, used by Wasmtime | weaker optimization than LLVM, API churn |
+| **LLVM** (`inkwell`/`llvm-sys`) | best optimization, mature | huge build dependency, needs LLVM dev packages, unsafe FFI, slow builds |
+| **Emit C** | simple, portable | imprecise codegen, needs a C compiler anyway, bad debugging story |
+| **Wasm** (`wasm-encoder`) | hermetic, easy to test in sandbox | not native performance, extra runtime dependency |
+
+**Recommendation:** build a MIR interpreter first (semantics oracle, no backend needed), then add **Cranelift** as the first native backend, and keep **LLVM** behind a feature flag for later optimization work. The backend interface stays tiny: `fn compile(module: &MirModule) -> ObjectFile`.
+
+## 4. Foundational dependencies
+
+Runtime dependencies of the compiler (initial):
+
+- `cranelift-codegen`, `cranelift-frontend`, `cranelift-module`, `cranelift-object` - native backend.
+- `serde`, `serde_json` - machine-readable diagnostics (AI interface).
+- `unicode-ident` - correct Unicode identifiers.
+
+Deliberately avoided initially:
+
+- parser generators (`lalrpop`, `pest`, ...) - a hand-written recursive-descent parser gives better errors and error recovery;
+- `logos` - a hand-written lexer is small, and precise spans/errors matter here;
+- `clap` - a compiler CLI is small; add it only if the flag surface grows;
+- `salsa` - incremental compilation is a later phase; introducing it early shapes everything around it.
+
+Dev dependencies: `insta` (snapshot tests), `pretty_assertions`, `proptest` (later).
+
+The `qpt` kernel has **zero** dependencies (only `core`/`std` as needed) and forbids `unsafe`.
+
+## 5. Milestones
+
+Each milestone ends with tests that actually run (once a linker is available) and a short design note.
+
+| # | Milestone | Deliverable / acceptance |
+| --- | --- | --- |
+| M0 | Environment + plan | this document, repo skeleton, toolchain installed |
+| M1 | Scaffold + diagnostics + lexer | **done:** `quintry lex file.q` dumps tokens; 16 unit tests + 10 golden fixtures; human diagnostic rendering (JSON rendering moves to M10) |
+| M2 | Parser + AST | `quintry parse file.q` dumps AST; snapshot tests; basic error recovery |
+| M3 | Name resolution + type checking | `quintry check file.q`; monomorphic core; bidirectional checking |
+| M4 | HIR + MIR + interpreter | `quintry run file.q` executes a subset; interpreter is the semantics oracle |
+| M5 | Cranelift backend + CLI | `quintry build examples/fib.q` produces a native executable with the same output as the interpreter |
+| M6 | ADTs, pattern matching, generics | matching exhaustiveness; monomorphization |
+| M7 | Ownership + borrow checking | moves, borrows, no use-after-move; NLL-style liveness |
+| M8 | QPT kernel | independent crate; dependent type theory core; NbE checker; property tests |
+| M9 | Contracts + verification | elaboration of `requires`/`ensures` into QPT; proof obligations; simple proofs checked |
+| M10 | QRE | structured failure explanations: VERIFIED / INVALID / UNPROVEN with counterexamples where available |
+| M11 | Incremental + optimization | dependency-aware caching, proof cache invalidation, LLVM backend, benchmarks |
+
+The specification's first milestone (parse, type-check, compile a small program) is M5.
+
+## 6. Architectural risks
+
+1. **Semantics gap (highest risk).** Source-level proofs do not automatically say anything about generated machine code. A "VERIFIED" status must state exactly what was verified and under which model. Mitigation: verify at HIR level first, keep the translation assumptions explicit in diagnostics, and never label a property verified beyond what the checked proof says.
+2. **Scope.** Quintry is three products at once: systems language, proof assistant, AI feedback loop. Mitigation: strict layering, the milestone order above, and refusing to start a phase before the previous one is tested.
+3. **Kernel soundness.** A bug in QPT makes everything it "verifies" worthless. Mitigation: tiny trusted core, no `unsafe`, no dependencies, extensive tests including known paradoxes that must be rejected.
+4. **Two logics.** The host language type system is not dependent; QPT is. Bridging them (contract elaboration) is research-flavored. Mitigation: keep QPT standalone and usable first; bridge with a deliberately limited, first-order logic over program expressions.
+5. **Borrow checking complexity.** Mitigation: start with simple affine ownership, add NLL-style liveness, avoid full Rust parity.
+6. **Incremental correctness.** Caching a proof result under wrong assumptions is worse than a slow build. Mitigation: hash every assumption into the cache key; invalidate conservatively.
+7. **Backend churn.** Cranelift's API changes. Mitigation: pin versions, isolate behind one module.
+8. **Diagnostic schema churn.** AI-readable output is an interface. Mitigation: version the JSON schema (`quintry.diag.v1`) and snapshot-test it.
+9. **Performance claims.** No benchmarks until M5, and never at the cost of correctness.
+
+## 7. Approved decisions (2026-12-23)
+
+All open questions were resolved by the project owner:
+
+1. **Syntax:** Rust-like braces - finalized in [GRAMMAR.md](GRAMMAR.md).
+2. **Backend:** Cranelift first; LLVM as a future optional backend.
+3. **Verification:** contracts elaborated into QPT proof obligations; the host language stays practical and ownership-based, not dependently typed.
+4. **Generics:** explicit, without trait/constraint bounds initially.
+5. **Crates:** one compiler crate (`qsc`); QPT becomes its own crate when implemented.
+6. **CLI:** `quintry`.
+7. **Environment:** `build-essential` is not installed yet; the musl + `rust-lld` workaround is used meanwhile.
+
+Additional approved decisions:
+
+- entry point `fn main()`;
+- a simple file-based module system;
+- basic console I/O and file operations;
+- the MIR interpreter is the semantic reference before any backend work;
+- keep compiler, trusted verifier, and QRE separated;
+- no `unsafe` Rust in the initial implementation;
+- no unnecessary dependencies or speculative abstractions.
+
+## 8. Progress log
+
+- **2026-12-23 - M0:** environment audited; Rust 1.100.1 installed; no system C toolchain, so builds use the self-contained musl target with `rust-lld` (see `.cargo/config.toml`).
+- **2026-12-23 - M1:** workspace and `qsc` crate scaffolded; grammar finalized in `GRAMMAR.md`; lexer implemented with golden tests covering valid and invalid tokens, comments, strings, numbers, and source locations. 16 unit tests and 10 golden fixtures pass; `clippy -D warnings` is clean. JSON diagnostic rendering deferred to M10.

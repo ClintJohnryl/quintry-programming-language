@@ -1,0 +1,19 @@
+== tokens ==
+Const "const" 1:1-1:6
+Ident "A" 1:7-1:8
+Colon ":" 1:8-1:9
+Ident "Int" 1:10-1:13
+Eq "=" 1:14-1:15
+Int "1__2" 1:16-1:20
+Semi ";" 1:20-1:21
+Const "const" 2:1-2:6
+Ident "B" 2:7-2:8
+Colon ":" 2:8-2:9
+Ident "Int" 2:10-2:13
+Eq "=" 2:14-2:15
+Int "1_" 2:16-2:18
+Semi ";" 2:18-2:19
+Eof "" 3:1-3:1
+== diagnostics ==
+E0102 error: invalid numeric literal `1__2` 1:16-1:20
+E0102 error: invalid numeric literal `1_` 2:16-2:18

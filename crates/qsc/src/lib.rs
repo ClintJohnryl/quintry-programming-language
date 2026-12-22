@@ -1,0 +1,10 @@
+//! `qsc` - the Quintry compiler.
+//!
+//! The crate is deliberately one crate for now: module boundaries are cheap,
+//! premature crate splits are not. The trusted proof kernel (`qpt`) becomes an
+//! independent crate when its implementation begins.
+
+#![forbid(unsafe_code)]
+
+pub mod diag;
+pub mod lexer;

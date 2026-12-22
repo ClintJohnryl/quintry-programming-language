@@ -1,0 +1,31 @@
+== tokens ==
+Const "const" 1:1-1:6
+Ident "EMPTY" 1:7-1:12
+Colon ":" 1:12-1:13
+Ident "Text" 1:14-1:18
+Eq "=" 1:19-1:20
+Str "\"\"" 1:21-1:23
+Semi ";" 1:23-1:24
+Const "const" 2:1-2:6
+Ident "HELLO" 2:7-2:12
+Colon ":" 2:12-2:13
+Ident "Text" 2:14-2:18
+Eq "=" 2:19-2:20
+Str "\"hello\"" 2:21-2:28
+Semi ";" 2:28-2:29
+Const "const" 3:1-3:6
+Ident "ESCAPES" 3:7-3:14
+Colon ":" 3:14-3:15
+Ident "Text" 3:16-3:20
+Eq "=" 3:21-3:22
+Str "\"line\\n tab\\t quote\\\" backslash\\\\ nul\\0\"" 3:23-3:63
+Semi ";" 3:63-3:64
+Const "const" 4:1-4:6
+Ident "UNICODE" 4:7-4:14
+Colon ":" 4:14-4:15
+Ident "Text" 4:16-4:20
+Eq "=" 4:21-4:22
+Str "\"héllo 🌍\"" 4:23-4:32
+Semi ";" 4:32-4:33
+Eof "" 5:1-5:1
+== diagnostics ==
