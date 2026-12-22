@@ -1,0 +1,17 @@
+== ast ==
+(program
+  (fn @1:1-14:6 name="main"
+    (generics)
+    (params)
+    (block @1:11-14:6
+      (let @2:5-5:7 mutable=false name="x"
+        (block @2:13-5:6
+          (let @3:9-3:19 mutable=false name="y"
+            (int @3:17-3:18 value=1))
+          (tail
+            (binary @4:9-4:14 op="+"
+              (path @4:9-4:10 name="y")
+              (int @4:13-4:14 value=1))))))))
+== diagnostics ==
+E0202 error: expected `;` or `}`, found `match` 9:5-9:10
+E0204 error: expected an item, found `}` 15:1-15:2

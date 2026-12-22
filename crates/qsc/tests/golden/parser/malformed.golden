@@ -1,0 +1,25 @@
+== ast ==
+(program
+  (fn @1:1-3:2 name="broken"
+    (generics)
+    (params
+      (param @1:11-1:17 name="a"
+        (type-path @1:14-1:17 name="Int")))
+    (block @1:18-3:2
+      (let @2:5-2:14 mutable=false name="x"
+        (int @2:13-2:14 value=1))))
+  (fn @5:1-7:2 name="also_broken"
+    (generics)
+    (params)
+    (ret
+      (type-error @5:21-5:22))
+    (block @5:21-7:2
+      (tail
+        (binary @6:5-7:2 op="+"
+          (int @6:5-6:6 value=1)
+          (error @7:1-7:2))))))
+== diagnostics ==
+E0202 error: expected `)`, found `{` 1:18-1:19
+E0202 error: expected `;`, found `}` 3:1-3:2
+E0205 error: expected a type, found `{` 5:21-5:22
+E0203 error: expected an expression, found `}` 7:1-7:2

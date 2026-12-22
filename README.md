@@ -23,6 +23,13 @@ Guiding principle:
 - [Implementation plan](docs/PLAN.md)
 - [Design sketch](docs/DESIGN.md)
 
+## Usage
+
+```sh
+cargo run -- lex path/to/file.q     # token stream
+cargo run -- parse path/to/file.q   # AST + diagnostics
+```
+
 ## Development environment
 
 Requires:

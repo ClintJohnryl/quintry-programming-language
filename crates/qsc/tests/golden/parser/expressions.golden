@@ -1,0 +1,79 @@
+== ast ==
+(program
+  (fn @1:1-14:2 name="main"
+    (generics)
+    (params)
+    (block @1:11-14:2
+      (let @2:5-2:35 mutable=false name="a"
+        (binary @2:13-2:34 op="-"
+          (binary @2:13-2:22 op="+"
+            (int @2:13-2:14 value=1)
+            (binary @2:17-2:22 op="*"
+              (int @2:17-2:18 value=2)
+              (int @2:21-2:22 value=3)))
+          (binary @2:25-2:34 op="%"
+            (binary @2:25-2:30 op="/"
+              (int @2:25-2:26 value=4)
+              (int @2:29-2:30 value=5))
+            (int @2:33-2:34 value=6))))
+      (let @3:5-3:25 mutable=false name="b"
+        (binary @3:14-3:24 op="*"
+          (binary @3:14-3:19 op="+"
+            (int @3:14-3:15 value=1)
+            (int @3:18-3:19 value=2))
+          (int @3:23-3:24 value=3)))
+      (let @4:5-4:29 mutable=false name="c"
+        (binary @4:13-4:28 op="||"
+          (path @4:13-4:14 name="a")
+          (binary @4:18-4:28 op="&&"
+            (path @4:18-4:19 name="b")
+            (unary @4:23-4:28 op="!"
+              (path @4:24-4:28 name="flag")))))
+      (let @5:5-5:43 mutable=false name="d"
+        (binary @5:13-5:42 op=">="
+          (binary @5:13-5:37 op=">"
+            (binary @5:13-5:33 op="<="
+              (binary @5:13-5:28 op="<"
+                (binary @5:13-5:24 op="!="
+                  (binary @5:13-5:19 op="=="
+                    (path @5:13-5:14 name="a")
+                    (path @5:18-5:19 name="b"))
+                  (path @5:23-5:24 name="c"))
+                (path @5:27-5:28 name="d"))
+              (path @5:32-5:33 name="e"))
+            (path @5:36-5:37 name="f"))
+          (path @5:41-5:42 name="g")))
+      (let @6:5-6:22 mutable=false name="e"
+        (call @6:13-6:21
+          (callee
+            (path @6:13-6:14 name="f"))
+          (args
+            (int @6:15-6:16 value=1)
+            (int @6:18-6:19 value=2))))
+      (let @7:5-7:21 mutable=false name="f"
+        (field @7:13-7:20 name="x"
+          (path @7:13-7:18 name="point")))
+      (let @8:5-8:34 mutable=false name="g"
+        (struct-expr @8:13-8:33
+          (path @8:13-8:18 name="Point")
+          (field-init @8:21-8:25 name="x"
+            (int @8:24-8:25 value=1))
+          (field-init @8:27-8:31 name="y"
+            (int @8:30-8:31 value=2))))
+      (let @9:5-9:21 mutable=false name="h"
+        (tuple @9:13-9:20
+          (int @9:14-9:15 value=1)
+          (int @9:17-9:18 value=2)))
+      (let @10:5-10:16 mutable=false name="i"
+        (tuple @10:13-10:15))
+      (let @11:5-11:20 mutable=false name="j"
+        (unary @11:13-11:19 op="&mut"
+          (path @11:18-11:19 name="x")))
+      (let @12:5-12:16 mutable=false name="k"
+        (unary @12:13-12:15 op="-"
+          (int @12:14-12:15 value=1)))
+      (let @13:5-13:19 mutable=false name="l"
+        (block @13:13-13:18
+          (tail
+            (int @13:15-13:16 value=1)))))))
+== diagnostics ==

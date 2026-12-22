@@ -1,0 +1,49 @@
+== ast ==
+(program
+  (fn @1:1-3:2 name="identity"
+    (generics T)
+    (params
+      (param @1:16-1:24 name="value"
+        (type-path @1:23-1:24 name="T")))
+    (ret
+      (type-path @1:29-1:30 name="T"))
+    (block @1:31-3:2
+      (tail
+        (path @2:5-2:10 name="value"))))
+  (fn @5:1-10:2 name="divide"
+    (generics)
+    (params
+      (param @5:11-5:17 name="a"
+        (type-path @5:14-5:17 name="Int"))
+      (param @5:19-5:25 name="b"
+        (type-path @5:22-5:25 name="Int")))
+    (ret
+      (type-path @5:30-5:33 name="Int"))
+    (requires
+      (binary @6:14-6:20 op="!="
+        (path @6:14-6:15 name="b")
+        (int @6:19-6:20 value=0)))
+    (ensures
+      (binary @7:13-7:36 op="=="
+        (binary @7:13-7:31 op="+"
+          (binary @7:13-7:23 op="*"
+            (path @7:13-7:19 name="result")
+            (path @7:22-7:23 name="b"))
+          (binary @7:26-7:31 op="%"
+            (path @7:26-7:27 name="a")
+            (path @7:30-7:31 name="b")))
+        (path @7:35-7:36 name="a")))
+    (block @8:1-10:2
+      (tail
+        (binary @9:5-9:10 op="/"
+          (path @9:5-9:6 name="a")
+          (path @9:9-9:10 name="b")))))
+  (fn @12:1-14:2 name="no_return_type"
+    (generics)
+    (params
+      (param @12:19-12:25 name="x"
+        (type-path @12:22-12:25 name="Int")))
+    (block @12:27-14:2
+      (let @13:5-13:15 mutable=false name="y"
+        (path @13:13-13:14 name="x")))))
+== diagnostics ==

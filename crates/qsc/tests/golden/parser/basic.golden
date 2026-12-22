@@ -1,0 +1,43 @@
+== ast ==
+(program
+  (mod @2:1-2:14 name="geometry")
+  (use @3:1-3:20
+    (path @3:5-3:19 name="geometry::area"))
+  (fn @5:1-14:2 name="main"
+    (generics)
+    (params)
+    (block @5:11-14:2
+      (let @6:5-6:19 mutable=false name="width"
+        (int @6:17-6:18 value=3))
+      (let @7:5-7:20 mutable=false name="height"
+        (int @7:18-7:19 value=4))
+      (let @8:5-8:37 mutable=false name="total"
+        (call @8:17-8:36
+          (callee
+            (path @8:17-8:21 name="area"))
+          (args
+            (path @8:22-8:27 name="width")
+            (path @8:29-8:35 name="height"))))
+      (tail
+        (if @9:5-13:6
+          (condition
+            (binary @9:8-9:18 op=">"
+              (path @9:8-9:13 name="total")
+              (int @9:16-9:18 value=10)))
+          (then
+            (block @9:19-11:6
+              (expr-stmt
+                (call @10:9-10:21
+                  (callee
+                    (path @10:9-10:14 name="print"))
+                  (args
+                    (path @10:15-10:20 name="total"))))))
+          (else
+            (block @11:12-13:6
+              (expr-stmt
+                (call @12:9-12:17
+                  (callee
+                    (path @12:9-12:14 name="print"))
+                  (args
+                    (int @12:15-12:16 value=0)))))))))))
+== diagnostics ==

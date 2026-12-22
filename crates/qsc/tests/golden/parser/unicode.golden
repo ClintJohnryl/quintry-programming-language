@@ -1,0 +1,13 @@
+== ast ==
+(program
+  (fn @1:1-5:2 name="main"
+    (generics)
+    (params)
+    (block @1:11-5:2
+      (let @2:5-2:26 mutable=false name="café"
+        (str @2:16-2:25 value="naïve 🌍"))
+      (let @3:5-3:19 mutable=false name="变量"
+        (path @3:14-3:18 name="café"))
+      (tail
+        (path @4:5-4:7 name="变量")))))
+== diagnostics ==

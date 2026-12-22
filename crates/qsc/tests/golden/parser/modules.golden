@@ -1,0 +1,20 @@
+== ast ==
+(program
+  (mod @1:1-1:14 name="geometry")
+  (mod @2:1-2:10 name="math")
+  (use @4:1-4:20
+    (path @4:5-4:19 name="geometry::area"))
+  (use @5:1-5:16
+    (path @5:5-5:15 name="math::sqrt"))
+  (fn @7:1-9:2 name="main"
+    (generics)
+    (params)
+    (block @7:11-9:2
+      (let @8:5-8:24 mutable=false name="a"
+        (call @8:13-8:23
+          (callee
+            (path @8:13-8:17 name="area"))
+          (args
+            (int @8:18-8:19 value=2)
+            (int @8:21-8:22 value=3)))))))
+== diagnostics ==
