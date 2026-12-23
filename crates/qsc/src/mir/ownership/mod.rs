@@ -32,12 +32,14 @@
 //! Borrowing (`&T`/`&mut T`) is not analyzed yet: references remain opaque
 //! `Copy` values until M8.2.
 
+pub mod borrows;
 pub mod dataflow;
 pub mod state;
 
 use crate::diag::Span;
 use crate::mir::{AdtInfo, AdtKind, MirType};
 
+pub use borrows::check_borrows;
 pub use dataflow::check_ownership;
 
 /// A structured ownership diagnostic.

@@ -22,7 +22,7 @@ use qsc::hir::HirModule;
 use qsc::lexer::lex;
 use qsc::mir::interp::{InterpreterConfig, RuntimeError, Value, interpret};
 use qsc::mir::lower::lower;
-use qsc::mir::ownership::{OwnershipError, check_ownership};
+use qsc::mir::ownership::{OwnershipError, check_borrows, check_ownership};
 use qsc::mir::validate::{ValidatedProgram, validate};
 use qsc::parser::parse;
 use qsc::sema::mono::{MonoLimits, monomorphize};
@@ -324,6 +324,10 @@ fn mir_file(path: &str) -> ExitCode {
         let ownership = check_ownership(&lowered.program);
         failed |= report_ownership_errors(&output.sources, &output.hir.modules, &ownership);
     }
+    if !failed {
+        let borrows = check_borrows(&lowered.program);
+        failed |= report_ownership_errors(&output.sources, &output.hir.modules, &borrows);
+    }
 
     if failed {
         ExitCode::FAILURE
@@ -363,6 +367,10 @@ fn with_validated_mir(
 
     let ownership = check_ownership(&lowered.program);
     if report_ownership_errors(&output.sources, &output.hir.modules, &ownership) {
+        return ExitCode::FAILURE;
+    }
+    let borrows = check_borrows(&lowered.program);
+    if report_ownership_errors(&output.sources, &output.hir.modules, &borrows) {
         return ExitCode::FAILURE;
     }
 

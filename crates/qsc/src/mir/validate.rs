@@ -482,6 +482,16 @@ impl Validator<'_> {
                     }
                 }
             }
+            Rvalue::Ref { mutable, place } => {
+                let inner = self.place_type(function, place);
+                if let Some(inner) = inner {
+                    let expected = MirType::Ref {
+                        mutable: *mutable,
+                        inner: Box::new(inner),
+                    };
+                    self.expect_type(span, dest_ty, Some(expected), "reference creation");
+                }
+            }
             Rvalue::Discriminant(place) => {
                 let place_ty = self.place_type(function, place);
                 match &place_ty {

@@ -102,8 +102,17 @@ pub enum Value {
     Unit,
     Tuple(Vec<Value>),
     Struct(Vec<Value>),
-    Enum { variant: u32, fields: Vec<Value> },
+    Enum {
+        variant: u32,
+        fields: Vec<Value>,
+    },
     Fn(FnId),
+    /// Opaque reference token. The language has no dereference operation yet,
+    /// so no aliasing semantics are observable at runtime (M8.4 will design
+    /// the real reference representation).
+    Ref {
+        mutable: bool,
+    },
 }
 
 impl fmt::Display for Value {
@@ -148,6 +157,7 @@ impl fmt::Display for Value {
                 Ok(())
             }
             Value::Fn(id) => write!(f, "fn{}", id.0),
+            Value::Ref { mutable } => f.write_str(if *mutable { "&mut _" } else { "&_" }),
         }
     }
 }
@@ -461,6 +471,7 @@ impl Interpreter<'_> {
                     },
                 })
             }
+            Rvalue::Ref { mutable, .. } => Ok(Value::Ref { mutable: *mutable }),
             Rvalue::Call { .. } => unreachable!("calls are handled in execute_statement"),
             Rvalue::Discriminant(place) => {
                 let frame = self.stack.last().expect("frame exists");

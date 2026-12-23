@@ -501,9 +501,19 @@ impl Lowerer<'_> {
                     );
                 }
                 UnaryOp::Ref | UnaryOp::RefMut => {
-                    self.unsupported(
+                    let mutable = *op == UnaryOp::RefMut;
+                    let place = match self.lower_place_expr(builder, operand) {
+                        Some(place) => place,
+                        None => {
+                            // Borrowing a temporary: give it storage first.
+                            let local = self.lower_expr(builder, operand);
+                            Place::local(local)
+                        }
+                    };
+                    builder.assign(
+                        Place::local(dest),
+                        Rvalue::Ref { mutable, place },
                         expr.span,
-                        "references are not supported by the interpreter yet (borrow checking is a later milestone)",
                     );
                 }
             },

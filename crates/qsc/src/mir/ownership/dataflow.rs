@@ -157,7 +157,7 @@ fn operand_list(rvalue: &Rvalue) -> Vec<&Operand> {
             operands.extend(args.iter());
             operands
         }
-        Rvalue::Discriminant(_) => Vec::new(),
+        Rvalue::Discriminant(_) | Rvalue::Ref { .. } => Vec::new(),
     }
 }
 
@@ -316,6 +316,16 @@ fn check_statement(
     if let Rvalue::Discriminant(inner) = rvalue {
         check_place_read(
             program, function, paths, state, inner, span, move_sites, errors,
+        );
+    }
+
+    // Borrowing reads the place: it must be available.
+    if let Rvalue::Ref {
+        place: borrowed, ..
+    } = rvalue
+    {
+        check_place_read(
+            program, function, paths, state, borrowed, span, move_sites, errors,
         );
     }
 

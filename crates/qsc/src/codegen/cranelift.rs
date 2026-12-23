@@ -797,6 +797,12 @@ impl Translation<'_, '_, '_> {
                     self.assign(place, tag, span);
                 }
             }
+            Rvalue::Ref { .. } => {
+                self.error(
+                    span,
+                    "references are not supported by the Cranelift backend yet",
+                );
+            }
             Rvalue::Call { callee, args } => self.translate_call(place, callee, args, span),
         }
     }

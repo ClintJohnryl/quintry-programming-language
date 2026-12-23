@@ -107,6 +107,7 @@ impl PathTable {
                         }
                     }
                     Rvalue::Discriminant(place) => collect_place(&mut paths, place),
+                    Rvalue::Ref { place, .. } => collect_place(&mut paths, place),
                 }
             }
             match &block.terminator.kind {

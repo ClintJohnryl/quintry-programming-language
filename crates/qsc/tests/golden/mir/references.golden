@@ -1,0 +1,29 @@
+== mir ==
+adt 0 struct Point {
+    field 0: Int;
+    field 1: Int;
+}
+
+fn 0 main() -> Int {
+    let _0: Int;
+    let _1: Point; // point
+    let _2: Int;
+    let _3: Int;
+    let _4: &Int; // x_ref
+    let _5: &mut Int; // y_ref
+    let _6: &Int;
+    let _7: &mut Int;
+
+    block 0 {
+        _2 = const 1;
+        _3 = const 2;
+        _1 = Point{move _2, move _3};
+        _4 = &_1.0;
+        _5 = &mut _1.1;
+        _6 = copy _4;
+        _7 = copy _5;
+        _0 = copy _1.0;
+        return move _0;
+    }
+}
+== diagnostics ==

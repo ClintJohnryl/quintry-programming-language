@@ -278,3 +278,23 @@ the original move.
 
 Borrowing is not analyzed yet (M8.2): references remain opaque `Copy` values,
 and `&mut` does not restrict aliasing.
+
+## 12. Borrow checking (M8.2, implemented)
+
+Loans are tracked at the MIR level (`mir/ownership/borrows.rs`): every
+`&place` / `&mut place` creates a loan with a deterministic id; a forward
+may-analysis tracks which loans each local may hold, and a loan is live while
+some live local holds it (liveness-based, NLL-flavoured expiry rather than
+lexical scope). Conflicts are detected on overlapping places for borrow
+creation, moves and writes. Place overlap is projection-aware: distinct fields
+or variants are disjoint, parent/child projections overlap, and mixed
+projections are conservative.
+
+References now lower into MIR (`Rvalue::Ref`). The interpreter models them as
+opaque tokens - the grammar has no dereference operator yet - and Cranelift
+still rejects them until M8.4 defines a runtime representation.
+
+Conservative restrictions: no points-to analysis across calls (reference
+parameters are assumed not to alias), reads do not conflict with mutable
+loans, no reborrowing, no lifetime inference. M8.3 will refine expiry with
+richer control-flow analysis.

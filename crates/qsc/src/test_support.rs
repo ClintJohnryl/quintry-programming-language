@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use crate::mir::MirProgram;
 use crate::mir::lower::lower;
-use crate::mir::ownership::{OwnershipError, check_ownership};
+use crate::mir::ownership::{OwnershipError, check_borrows, check_ownership};
 use crate::sema::mono::{MonoLimits, monomorphize};
 use crate::sema::{SemaOutput, SourceProvider, analyze};
 
@@ -63,10 +63,17 @@ pub fn compile_to_mir(source: &str) -> MirProgram {
     let program = lower_to_mir(source);
     let errors = check_ownership(&program);
     assert!(errors.is_empty(), "ownership errors: {errors:#?}");
+    let errors = check_borrows(&program);
+    assert!(errors.is_empty(), "borrow errors: {errors:#?}");
     program
 }
 
 /// Ownership diagnostics of a program (which may have none).
 pub fn ownership_errors(source: &str) -> Vec<OwnershipError> {
     check_ownership(&lower_to_mir(source))
+}
+
+/// Borrow-checking diagnostics of a program (which may have none).
+pub fn borrow_errors(source: &str) -> Vec<OwnershipError> {
+    check_borrows(&lower_to_mir(source))
 }

@@ -999,6 +999,9 @@ impl Checker<'_> {
                 self.expr(HirExprKind::Continue, Type::Never, span)
             }
             ExprKind::Unary { op, operand } => {
+                if *op == UnaryOp::RefMut {
+                    self.check_mutable_borrow(ctx, operand);
+                }
                 let operand = self.check_expr(ctx, operand);
                 let ty = match op {
                     UnaryOp::Neg => {
@@ -1816,6 +1819,25 @@ impl Checker<'_> {
         (ret.substitute(&subst), type_args)
     }
 
+    fn check_mutable_borrow(&mut self, ctx: &FnCtx, operand: &ast::Expr) {
+        // Only local places have a binding to check; temporaries and items
+        // have no mutability.
+        let Some(root) = place_root_local(ctx, operand) else {
+            return;
+        };
+        if !ctx.local(root).mutable {
+            let binding = ctx.local(root);
+            let name = binding.name.clone();
+            let location = self.location(self.module, binding.span);
+            self.error_with_note(
+                "E0910",
+                operand.span,
+                format!("cannot borrow `{name}` as mutable: the binding is not declared `mut`"),
+                format!("the binding at {location} is immutable"),
+            );
+        }
+    }
+
     fn check_binary(&mut self, op: BinaryOp, lhs: &HirExpr, rhs: &HirExpr, span: Span) -> Type {
         match op {
             BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => {
@@ -2026,6 +2048,16 @@ impl FnCtx {
 
     fn pop_scope(&mut self) {
         self.scopes.pop();
+    }
+}
+
+fn place_root_local(ctx: &FnCtx, expr: &ast::Expr) -> Option<LocalId> {
+    match &expr.kind {
+        ExprKind::Path(path) if path.segments.len() == 1 && path.generic_args.is_empty() => {
+            ctx.lookup(&path.segments[0].name)
+        }
+        ExprKind::Field { base, .. } => place_root_local(ctx, base),
+        _ => None,
     }
 }
 
@@ -2435,6 +2467,13 @@ mod tests {
         let out =
             analyze_one("struct P { x: Int } fn main() { let mut p = P { x: 1 }; p.x = true; }");
         assert!(codes(&out).contains(&"E0304"), "{:?}", out.diagnostics);
+    }
+
+    #[test]
+    fn mutable_borrow_requires_mutable_binding() {
+        let out = analyze_one("fn main() -> Int { let value = 10; let r = &mut value; r; 1 }");
+        assert!(codes(&out).contains(&"E0910"), "{:?}", out.diagnostics);
+        assert_ok("fn main() -> Int { let mut value = 10; let r = &mut value; r; 1 }");
     }
 
     #[test]

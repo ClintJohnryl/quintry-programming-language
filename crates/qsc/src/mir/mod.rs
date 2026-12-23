@@ -230,6 +230,11 @@ pub enum Rvalue {
         callee: Operand,
         args: Vec<Operand>,
     },
+    /// Borrows a place: `&place` or `&mut place`.
+    Ref {
+        mutable: bool,
+        place: Place,
+    },
     /// Variant index of an enum place, as `Int`.
     Discriminant(Place),
 }
@@ -492,6 +497,10 @@ impl MirProgram {
                     }
                     Rvalue::Discriminant(place) => {
                         format!("discriminant {}", self.place_text(place))
+                    }
+                    Rvalue::Ref { mutable, place } => {
+                        let marker = if *mutable { "&mut " } else { "&" };
+                        format!("{marker}{}", self.place_text(place))
                     }
                 };
                 format!("{} = {value};", self.place_text(place))
