@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 
 use crate::mir::MirProgram;
 use crate::mir::lower::lower;
+use crate::mir::ownership::{OwnershipError, check_ownership};
+use crate::sema::mono::{MonoLimits, monomorphize};
 use crate::sema::{SemaOutput, SourceProvider, analyze};
 
 pub struct MemoryProvider(pub HashMap<PathBuf, String>);
@@ -32,15 +34,15 @@ pub fn analyze_one(source: &str) -> SemaOutput {
 }
 
 /// Analyzes, monomorphizes and lowers a single-file program, asserting that
-/// every stage is clean.
-pub fn compile_to_mir(source: &str) -> MirProgram {
+/// every stage is clean except ownership (checked separately).
+pub fn lower_to_mir(source: &str) -> MirProgram {
     let out = analyze_one(source);
     assert!(
         out.diagnostics.is_empty(),
         "compile errors: {:?}",
         out.diagnostics
     );
-    let mono = crate::sema::mono::monomorphize(&out.hir, crate::sema::mono::MonoLimits::default());
+    let mono = monomorphize(&out.hir, MonoLimits::default());
     assert!(
         mono.diagnostics.is_empty(),
         "monomorphization errors: {:?}",
@@ -53,4 +55,18 @@ pub fn compile_to_mir(source: &str) -> MirProgram {
         lowered.diagnostics
     );
     lowered.program
+}
+
+/// Like [`lower_to_mir`] but also requires the ownership analysis to be
+/// clean. All tests using this double as ownership regressions.
+pub fn compile_to_mir(source: &str) -> MirProgram {
+    let program = lower_to_mir(source);
+    let errors = check_ownership(&program);
+    assert!(errors.is_empty(), "ownership errors: {errors:#?}");
+    program
+}
+
+/// Ownership diagnostics of a program (which may have none).
+pub fn ownership_errors(source: &str) -> Vec<OwnershipError> {
+    check_ownership(&lower_to_mir(source))
 }

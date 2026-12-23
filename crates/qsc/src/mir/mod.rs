@@ -16,6 +16,7 @@
 pub mod interp;
 pub mod layout;
 pub mod lower;
+pub mod ownership;
 pub mod validate;
 
 use std::fmt::Write as _;
@@ -194,7 +195,7 @@ impl Place {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 pub enum Projection {
     /// Tuple element or struct field.
     Field(u32),

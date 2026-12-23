@@ -22,6 +22,7 @@ use qsc::hir::HirModule;
 use qsc::lexer::lex;
 use qsc::mir::interp::{InterpreterConfig, RuntimeError, Value, interpret};
 use qsc::mir::lower::lower;
+use qsc::mir::ownership::{OwnershipError, check_ownership};
 use qsc::mir::validate::{ValidatedProgram, validate};
 use qsc::parser::parse;
 use qsc::sema::mono::{MonoLimits, monomorphize};
@@ -175,6 +176,37 @@ fn report_sema_diagnostics<'a>(
     failed
 }
 
+/// Reports ownership diagnostics; returns true if any was reported.
+fn report_ownership_errors(
+    sources: &[String],
+    modules: &[HirModule],
+    errors: &[OwnershipError],
+) -> bool {
+    for error in errors {
+        match modules.iter().position(|module| module.path == error.file) {
+            Some(index) => {
+                let source = &sources[index];
+                let line_index = LineIndex::new(source);
+                eprintln!(
+                    "error[{}]: {} at {}:{}",
+                    error.code,
+                    error.message,
+                    error.file,
+                    line_index.render_span(source, error.span)
+                );
+                for (span, label) in &error.related {
+                    eprintln!(
+                        "  note: {label} at {}",
+                        line_index.render_span(source, *span)
+                    );
+                }
+            }
+            None => eprintln!("error[{}]: {} at {}", error.code, error.message, error.file),
+        }
+    }
+    !errors.is_empty()
+}
+
 fn report_codegen_errors(
     sources: &[String],
     modules: &[HirModule],
@@ -288,6 +320,10 @@ fn mir_file(path: &str) -> ExitCode {
         }
         failed = true;
     }
+    if !failed {
+        let ownership = check_ownership(&lowered.program);
+        failed |= report_ownership_errors(&output.sources, &output.hir.modules, &ownership);
+    }
 
     if failed {
         ExitCode::FAILURE
@@ -324,6 +360,12 @@ fn with_validated_mir(
             return ExitCode::FAILURE;
         }
     };
+
+    let ownership = check_ownership(&lowered.program);
+    if report_ownership_errors(&output.sources, &output.hir.modules, &ownership) {
+        return ExitCode::FAILURE;
+    }
+
     action(&output, validated)
 }
 

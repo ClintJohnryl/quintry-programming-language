@@ -256,3 +256,25 @@ temporaries.
 
 There is no borrow checker yet: aliasing through references is not restricted,
 and mutable references are not implemented.
+
+## 11. Ownership (M8.1, implemented)
+
+Ownership is a dedicated MIR analysis, not part of type checking:
+`mir/ownership/` performs a forward may-analysis over the control-flow graph
+(fixed point over branch joins and loop backedges) tracking move paths.
+
+Rules: `Copy` values are duplicated on use; everything else moves. The
+classification is structural (scalars, references and function references are
+Copy; aggregates are Copy when every field/variant payload is; `Text` is not;
+there are no user-defined Copy traits). Moving a place makes it and its
+descendants unavailable until reassigned; fields are tracked independently, so
+a partial move keeps the other fields usable while whole-aggregate use is an
+error. Parameters start available; other locals start uninitialized.
+
+Diagnostics: `E0901` use of a moved/possibly moved value, `E0902` assignment
+into an unavailable place, `E0903` use of a partially moved aggregate, `E0904`
+use of an uninitialized value, `E0905` analysis limit. Related spans point at
+the original move.
+
+Borrowing is not analyzed yet (M8.2): references remain opaque `Copy` values,
+and `&mut` does not restrict aliasing.

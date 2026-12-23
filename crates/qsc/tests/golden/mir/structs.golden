@@ -10,19 +10,15 @@ fn 0 main() -> Int {
     let _2: Int;
     let _3: Int;
     let _4: Int;
-    let _5: Point;
-    let _6: Int;
-    let _7: Point;
+    let _5: Int;
 
     block 0 {
         _2 = const 1;
         _3 = const 2;
         _1 = Point{move _2, move _3};
-        _5 = move _1;
-        _4 = copy _5.0;
-        _7 = move _1;
-        _6 = copy _7.1;
-        _0 = move _4 + move _6;
+        _4 = copy _1.0;
+        _5 = copy _1.1;
+        _0 = move _4 + move _5;
         return move _0;
     }
 }

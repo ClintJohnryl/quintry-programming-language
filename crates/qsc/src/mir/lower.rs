@@ -297,7 +297,7 @@ impl Lowerer<'_> {
                 }
                 HirStmt::Assign(stmt) => {
                     let value = self.lower_expr(builder, &stmt.value);
-                    let operand = read_operand(builder, value);
+                    let operand = read_operand(&self.adts, builder, value);
                     let place = self.lower_assign_place(builder, &stmt.place);
                     builder.assign(place, Rvalue::Use(operand), stmt.span);
                 }
@@ -343,7 +343,7 @@ impl Lowerer<'_> {
                 let Some(source) = builder.local_map.get(local).copied() else {
                     return;
                 };
-                let operand = read_operand(builder, source);
+                let operand = read_operand(&self.adts, builder, source);
                 builder.assign(Place::local(dest), Rvalue::Use(operand), expr.span);
             }
             HirExprKind::Item { def, .. } => self.lower_item_value(builder, *def, dest, expr.span),
@@ -377,16 +377,24 @@ impl Lowerer<'_> {
                 );
             }
             HirExprKind::Field { base, index, .. } => {
-                let base_local = self.lower_expr(builder, base);
-                let place = Place {
-                    local: base_local,
-                    projection: vec![Projection::Field(*index)],
+                // Project the base place directly when possible: moving the
+                // whole aggregate just to read one field would destroy
+                // partial-move semantics.
+                let ty = self.lower_type(&expr.ty);
+                let place = match self.lower_place_expr(builder, base) {
+                    Some(mut place) => {
+                        place.projection.push(Projection::Field(*index));
+                        place
+                    }
+                    None => {
+                        let base_local = self.lower_expr(builder, base);
+                        Place {
+                            local: base_local,
+                            projection: vec![Projection::Field(*index)],
+                        }
+                    }
                 };
-                let operand = if is_copy(&self.lower_type(&expr.ty)) {
-                    Operand::Copy(place)
-                } else {
-                    Operand::Move(place)
-                };
+                let operand = place_operand(&self.adts, &place, &ty);
                 builder.assign(Place::local(dest), Rvalue::Use(operand), expr.span);
             }
             HirExprKind::Call { callee, args, .. } => {
@@ -677,6 +685,22 @@ impl Lowerer<'_> {
     }
 
     /// Maps a resolved HIR place to a MIR place.
+    /// Lowers a place expression (a local or a field chain) to a MIR place.
+    fn lower_place_expr(&self, builder: &FnBuilder, expr: &HirExpr) -> Option<Place> {
+        match &expr.kind {
+            HirExprKind::Local(local) => {
+                let mir_local = builder.local_map.get(local).copied()?;
+                Some(Place::local(mir_local))
+            }
+            HirExprKind::Field { base, index, .. } => {
+                let mut place = self.lower_place_expr(builder, base)?;
+                place.projection.push(Projection::Field(*index));
+                Some(place)
+            }
+            _ => None,
+        }
+    }
+
     fn lower_assign_place(&mut self, builder: &FnBuilder, place: &crate::hir::HirPlace) -> Place {
         let local = match builder.local_map.get(&place.local).copied() {
             Some(local) => local,
@@ -764,7 +788,7 @@ impl Lowerer<'_> {
                 let ty = self.lower_type(&pattern.ty);
                 let mir_local = builder.push_local(name, ty.clone(), false, pattern.span);
                 builder.local_map.insert(*local, mir_local);
-                let operand = place_operand(&place, &ty);
+                let operand = place_operand(&self.adts, &place, &ty);
                 builder.assign(Place::local(mir_local), Rvalue::Use(operand), pattern.span);
                 builder.terminate(TerminatorKind::Goto(success), pattern.span);
             }
@@ -863,7 +887,7 @@ impl Lowerer<'_> {
         targets: (BlockId, BlockId),
     ) {
         let (success, fail) = targets;
-        let left = place_operand(&place, &ty);
+        let left = place_operand(&self.adts, &place, &ty);
         let right = Operand::Const(constant);
         let cond = self.push_temp(builder, MirType::Bool, span);
         builder.assign(
@@ -886,32 +910,15 @@ impl Lowerer<'_> {
     }
 }
 
-/// Reads a local as an operand, using `Copy` for scalar types and `Move`
-/// otherwise. Ownership rules are refined by the borrow-checking milestone.
-fn read_operand(builder: &FnBuilder, local: LocalId) -> Operand {
+/// Reads a local as an operand, using `Copy` for `Copy` types and `Move`
+/// otherwise (see `mir::ownership::is_copy`).
+fn read_operand(adts: &[AdtInfo], builder: &FnBuilder, local: LocalId) -> Operand {
     let ty = &builder.locals[local.0 as usize].ty;
-    if is_copy(ty) {
-        Operand::Copy(Place::local(local))
-    } else {
-        Operand::Move(Place::local(local))
-    }
+    place_operand(adts, &Place::local(local), ty)
 }
 
-fn is_copy(ty: &MirType) -> bool {
-    matches!(
-        ty,
-        MirType::Int
-            | MirType::Bool
-            | MirType::Unit
-            | MirType::Never
-            | MirType::Ref { .. }
-            | MirType::Fn { .. }
-            | MirType::Error
-    )
-}
-
-fn place_operand(place: &Place, ty: &MirType) -> Operand {
-    if is_copy(ty) {
+fn place_operand(adts: &[AdtInfo], place: &Place, ty: &MirType) -> Operand {
+    if crate::mir::ownership::is_copy(adts, ty) {
         Operand::Copy(place.clone())
     } else {
         Operand::Move(place.clone())
