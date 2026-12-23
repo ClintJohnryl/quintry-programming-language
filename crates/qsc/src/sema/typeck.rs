@@ -340,16 +340,35 @@ impl Checker<'_> {
 
     fn signature_theorem(&mut self, def: DefId, item_index: usize) {
         let span = self.resolution.def(def).span;
-        self.warning(
-            "W0301",
-            span,
-            "theorem is UNPROVEN: the current proof syntax cannot express a QPT proof term",
-        );
         let name = self.resolution.def(def).name.clone();
+        let declaration = self.resolution.modules[self.module.0 as usize]
+            .program
+            .items[item_index]
+            .clone();
+        let status = match declaration {
+            Item::Theorem(decl) => {
+                let check = crate::sema::elaborate::check_theorem(&decl);
+                let had_errors = check
+                    .diagnostics
+                    .iter()
+                    .any(|diag| diag.severity == crate::diag::Severity::Error);
+                for diag in check.diagnostics {
+                    self.diagnostics.push(SemaDiagnostic {
+                        module: self.module,
+                        diag,
+                    });
+                }
+                if check.status == qpt::VerificationStatus::Unproven && !had_errors {
+                    self.warning("W0301", span, "theorem is UNPROVEN: no proof was supplied");
+                }
+                check.status
+            }
+            _ => qpt::VerificationStatus::Unproven,
+        };
         self.items[self.module.0 as usize][item_index] = Some(HirItem::Theorem(HirTheorem {
             def,
             name,
-            status: qpt::VerificationStatus::Unproven,
+            status,
             span,
         }));
     }
@@ -2659,9 +2678,12 @@ mod tests {
     }
 
     #[test]
-    fn theorem_warns() {
-        let out = analyze_one("theorem refl(a: Int): a == a { reflexivity; }");
-        assert!(codes(&out).contains(&"W0301"));
+    fn theorem_without_proof_warns() {
+        let out = analyze_one("theorem t(A: prop): A -> A { }");
+        assert!(codes(&out).contains(&"W0301"), "{:?}", out.diagnostics);
+        // A kernel-verified theorem produces no warning.
+        let out = analyze_one("theorem t(A: prop): A -> A { intro a: A { exact a; } }");
+        assert!(!codes(&out).contains(&"W0301"), "{:?}", out.diagnostics);
     }
 
     #[test]

@@ -55,16 +55,19 @@ Propositions are **not** host boolean expressions: `⊤` is not `true`, and `A �
 
 ```rust
 enum Prop {
-    True,                    // ⊤
-    False,                   // ⊥
+    True,                     // ⊤
+    False,                    // ⊥
+    Atom(String),             // a named atomic proposition
     And(Box<Prop>, Box<Prop>), // A ∧ B
     Or(Box<Prop>, Box<Prop>),  // A ∨ B
     Imp(Box<Prop>, Box<Prop>), // A → B
 }
 ```
 
-Atoms are deliberately absent: the kernel has no equality, quantifiers or
-induction yet, so there is nothing to treat as atomic.
+Atoms are opaque to the kernel: two atoms are equal exactly when their names
+are equal, and no rule proves one from anything else. The elaborator resolves
+names through an explicit proposition environment (theorem parameters of type
+`prop`) before they reach the kernel.
 
 ## 5. Proof-term representation
 
@@ -139,6 +142,37 @@ Consequence: the scrutinee of `∨E` and the premises of eliminations must be
 inferable (typically assumptions or other eliminations). An introduction form
 in such a position is rejected (`NotInferable`).
 
+## 8.1 Surface syntax (M10)
+
+The source syntax is elaborated into kernel terms by an untrusted elaborator
+(`crates/qsc/src/sema/elaborate.rs`); it is documented in GRAMMAR.md §11.
+Summary:
+
+```q
+theorem identity(A: prop): A -> A {
+    intro a: A {
+        exact a;
+    }
+}
+```
+
+| Statement | Kernel term |
+| --- | --- |
+| `exact h;` | `Var(index of h)` |
+| `intro h: A { body }` | `ImpIntro(body)` |
+| `apply f(a);` | `ImpElim(Var(f), Var(a))` |
+| `split { l } { r }` | `AndIntro(l, r)` |
+| `first(h);` / `second(h);` | `AndElimLeft(h)` / `AndElimRight(h)` |
+| `left { body }` / `right { body }` | `OrIntroLeft(body)` / `OrIntroRight(body)` |
+| `cases h { a: A => { l }, b: B => { r } }` | `OrElim(h, l, r)` |
+| `trivial;` | `TrueIntro` |
+| `absurd(h);` | `FalseElim(h)` |
+| `assume h: A;` | extends the initial context |
+
+`exact` does not compare types: a term that elaborates can still be rejected
+by the kernel (`INVALID`). Named assumptions resolve to the nearest binding and
+are translated into de Bruijn indices.
+
 ## 9. Normalization
 
 Not implemented in M9. Proof terms are checked as given; there is no rewriting
@@ -161,8 +195,10 @@ classification.
 
 - The compiler depends on `qpt` and records each theorem's status in HIR
   (`HirTheorem::status`).
-- No proof-term surface syntax exists yet, so every theorem is `UNPROVEN`
-  (`W0301`), never `INVALID`.
+- Since M10, theorems carry explicit QPT propositions and proofs; the
+  elaborator translates them and the kernel decides the status. Missing proofs
+  are `UNPROVEN` (`W0301`), kernel rejections are `INVALID` (`E1006`), and
+  accepted proofs are `VERIFIED`.
 - Contracts (`requires`/`ensures`) are type-checked but not verified; they are
   `UNPROVEN` obligations and are not yet connected to QPT.
 - The kernel does not depend on Cranelift or the interpreter, and native/MIR
@@ -170,11 +206,12 @@ classification.
 
 ## 12. Known limitations
 
-- No surface proof-term syntax: proofs cannot currently be written in Quintry
-  source, so no theorem can become `VERIFIED` from source yet.
 - The kernel's logic has no equality, arithmetic, quantifiers or induction, so
   host-language propositions such as `a == a` cannot be expressed in it yet.
-- No tactic framework, no automated search, no proof explanation (QRE).
-- No contract verification.
-- Proposition atoms and a bridge from host expressions to QPT propositions
-  are future work.
+- Proofs are explicit natural-deduction terms: there are no tactics, no
+  automated search and no proof explanation (QRE).
+- `exact` relies on the kernel for type comparison; other statements are
+  goal-directed and reject shape mismatches during elaboration.
+- Contract verification is not implemented.
+- Atom theories and a bridge from host expressions to QPT propositions are
+  future work.

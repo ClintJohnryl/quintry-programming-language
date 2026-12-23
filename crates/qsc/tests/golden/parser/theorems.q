@@ -1,8 +1,15 @@
-theorem add_zero(a: Int): a + 0 == a {
-    reflexivity;
+theorem identity(A: prop): A -> A {
+    intro a: A {
+        exact a;
+    }
 }
 
-theorem add_comm(a: Int, b: Int): a + b == b + a {
-    induction a;
-    simp;
+theorem and_comm(A: prop, B: prop): (A && B) -> (B && A) {
+    intro h: A && B {
+        split {
+            second(h);
+        } {
+            first(h);
+        }
+    }
 }

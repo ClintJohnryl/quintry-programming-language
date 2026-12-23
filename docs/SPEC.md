@@ -395,3 +395,6 @@ The human remains in control.
   terms and a bidirectional checker). The theorem/proof surface syntax is
   still provisional, so theorem declarations are reported as `UNPROVEN`.
   See `docs/QPT.md`.
+- **M10:** QPT surface syntax (propositions and explicit proofs) is elaborated
+  into kernel terms; kernel-accepted theorems are `VERIFIED`, kernel-rejected
+  proofs are `INVALID`, and missing proofs remain `UNPROVEN`.

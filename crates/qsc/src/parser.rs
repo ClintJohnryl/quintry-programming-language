@@ -493,7 +493,7 @@ impl<'src> Parser<'src> {
         let name = self.expect_ident();
         let params = self.parse_params();
         self.expect(Colon);
-        let proposition = self.parse_expr_no_struct();
+        let proposition = self.parse_prop();
         let proof = self.parse_proof_block();
         let span = start.join(proof.span);
         TheoremDecl {
@@ -507,10 +507,10 @@ impl<'src> Parser<'src> {
 
     fn parse_proof_block(&mut self) -> ProofBlock {
         let start = self.peek_span();
-        let mut tactics = Vec::new();
+        let mut statements = Vec::new();
         if !self.expect(LBrace) {
             return ProofBlock {
-                tactics,
+                statements,
                 span: start,
             };
         }
@@ -524,25 +524,236 @@ impl<'src> Parser<'src> {
                 break;
             }
             let before = self.pos;
-            let name = self.expect_ident();
-            let arg = if self.starts_expr() {
-                Some(self.parse_expr())
-            } else {
-                None
-            };
-            self.expect(Semi);
-            tactics.push(Tactic {
-                span: name.span.join(self.prev_span()),
-                name,
-                arg,
-            });
+            if let Some(statement) = self.parse_proof_stmt() {
+                statements.push(statement);
+            }
             if self.pos == before {
                 self.bump();
             }
         }
         ProofBlock {
-            tactics,
+            statements,
             span: start.join(self.prev_span()),
+        }
+    }
+
+    fn parse_proof_stmt(&mut self) -> Option<ProofStmt> {
+        let start = self.peek_span();
+        if !self.at(TokenKind::Ident) {
+            self.error_expected("a proof step");
+            return None;
+        }
+        let keyword = self.bump();
+        let keyword_text = self.text(keyword).to_string();
+        let statement = match keyword_text.as_str() {
+            "assume" => {
+                let name = self.expect_ident();
+                self.expect(Colon);
+                let proposition = self.parse_prop();
+                self.expect(Semi);
+                ProofStmt::Assume {
+                    name,
+                    proposition,
+                    span: start.join(self.prev_span()),
+                }
+            }
+            "exact" => {
+                let name = self.expect_ident();
+                self.expect(Semi);
+                ProofStmt::Exact {
+                    name,
+                    span: start.join(self.prev_span()),
+                }
+            }
+            "intro" => {
+                let name = self.expect_ident();
+                self.expect(Colon);
+                let proposition = self.parse_prop();
+                let body = self.parse_proof_block();
+                ProofStmt::Intro {
+                    name,
+                    proposition,
+                    body,
+                    span: start.join(self.prev_span()),
+                }
+            }
+            "apply" => {
+                let function = self.expect_ident();
+                self.expect(LParen);
+                let argument = self.expect_ident();
+                self.expect(RParen);
+                self.expect(Semi);
+                ProofStmt::Apply {
+                    function,
+                    argument,
+                    span: start.join(self.prev_span()),
+                }
+            }
+            "split" => {
+                let left = self.parse_proof_block();
+                let right = self.parse_proof_block();
+                ProofStmt::Split {
+                    left,
+                    right,
+                    span: start.join(self.prev_span()),
+                }
+            }
+            "first" | "second" => {
+                self.expect(LParen);
+                let name = self.expect_ident();
+                self.expect(RParen);
+                self.expect(Semi);
+                let span = start.join(self.prev_span());
+                if keyword_text == "first" {
+                    ProofStmt::First { name, span }
+                } else {
+                    ProofStmt::Second { name, span }
+                }
+            }
+            "left" | "right" => {
+                let body = self.parse_proof_block();
+                let span = start.join(self.prev_span());
+                if keyword_text == "left" {
+                    ProofStmt::Left { body, span }
+                } else {
+                    ProofStmt::Right { body, span }
+                }
+            }
+            "cases" => {
+                let scrutinee = self.expect_ident();
+                self.expect(LBrace);
+                let left_name = self.expect_ident();
+                self.expect(Colon);
+                let left_proposition = self.parse_prop();
+                self.expect(FatArrow);
+                let left_body = self.parse_proof_block();
+                self.expect(Comma);
+                let right_name = self.expect_ident();
+                self.expect(Colon);
+                let right_proposition = self.parse_prop();
+                self.expect(FatArrow);
+                let right_body = self.parse_proof_block();
+                self.expect(RBrace);
+                ProofStmt::Cases {
+                    scrutinee,
+                    left_name,
+                    left_proposition,
+                    left_body,
+                    right_name,
+                    right_proposition,
+                    right_body,
+                    span: start.join(self.prev_span()),
+                }
+            }
+            "trivial" => {
+                self.expect(Semi);
+                ProofStmt::Trivial {
+                    span: start.join(self.prev_span()),
+                }
+            }
+            "absurd" => {
+                self.expect(LParen);
+                let name = self.expect_ident();
+                self.expect(RParen);
+                self.expect(Semi);
+                ProofStmt::Absurd {
+                    name,
+                    span: start.join(self.prev_span()),
+                }
+            }
+            other => {
+                self.error("E0203", start, format!("unknown proof step `{other}`"));
+                return None;
+            }
+        };
+        Some(statement)
+    }
+
+    // -- QPT propositions -------------------------------------------------------
+
+    fn parse_prop(&mut self) -> PropExpr {
+        self.parse_prop_imp()
+    }
+
+    fn parse_prop_imp(&mut self) -> PropExpr {
+        let left = self.parse_prop_or();
+        if self.eat(Arrow).is_some() {
+            let right = self.parse_prop_imp();
+            let span = left.span.join(right.span);
+            return PropExpr {
+                kind: PropExprKind::Imp(Box::new(left), Box::new(right)),
+                span,
+            };
+        }
+        left
+    }
+
+    fn parse_prop_or(&mut self) -> PropExpr {
+        let mut left = self.parse_prop_and();
+        while self.eat(OrOr).is_some() {
+            let right = self.parse_prop_and();
+            let span = left.span.join(right.span);
+            left = PropExpr {
+                kind: PropExprKind::Or(Box::new(left), Box::new(right)),
+                span,
+            };
+        }
+        left
+    }
+
+    fn parse_prop_and(&mut self) -> PropExpr {
+        let mut left = self.parse_prop_atom();
+        while self.eat(AndAnd).is_some() {
+            let right = self.parse_prop_atom();
+            let span = left.span.join(right.span);
+            left = PropExpr {
+                kind: PropExprKind::And(Box::new(left), Box::new(right)),
+                span,
+            };
+        }
+        left
+    }
+
+    fn parse_prop_atom(&mut self) -> PropExpr {
+        let span = self.peek_span();
+        match self.peek() {
+            True => {
+                self.bump();
+                PropExpr {
+                    kind: PropExprKind::True,
+                    span,
+                }
+            }
+            False => {
+                self.bump();
+                PropExpr {
+                    kind: PropExprKind::False,
+                    span,
+                }
+            }
+            TokenKind::Ident => {
+                let ident = self.expect_ident();
+                PropExpr {
+                    kind: PropExprKind::Atom(ident),
+                    span,
+                }
+            }
+            LParen => {
+                self.bump();
+                let inner = self.parse_prop();
+                self.expect(RParen);
+                PropExpr {
+                    kind: inner.kind,
+                    span: span.join(self.prev_span()),
+                }
+            }
+            _ => {
+                self.error_expected("a proposition");
+                PropExpr {
+                    kind: PropExprKind::True,
+                    span,
+                }
+            }
         }
     }
 
@@ -1739,14 +1950,18 @@ mod tests {
     }
 
     #[test]
-    fn theorem_with_tactics() {
-        let program = parse_ok("theorem add_zero(a: Int): a + 0 == a { reflexivity; }");
+    fn theorem_with_proof_statements() {
+        let program = parse_ok("theorem identity(A: prop): A -> A { intro a: A { exact a; } }");
         let Item::Theorem(theorem) = &program.items[0] else {
             panic!("expected theorem");
         };
-        assert_eq!(theorem.name.name, "add_zero");
+        assert_eq!(theorem.name.name, "identity");
         assert_eq!(theorem.params.len(), 1);
-        assert_eq!(theorem.proof.tactics.len(), 1);
+        assert_eq!(theorem.proof.statements.len(), 1);
+        let ProofStmt::Intro { body, .. } = &theorem.proof.statements[0] else {
+            panic!("expected intro");
+        };
+        assert!(matches!(body.statements[0], ProofStmt::Exact { .. }));
     }
 
     #[test]

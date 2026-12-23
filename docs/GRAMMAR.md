@@ -109,9 +109,26 @@ variant_decl = IDENT [ "(" [ type { "," type } [ "," ] ] ")" ] ;
 type_decl    = "type" IDENT [ generics ] "=" type ";" ;
 const_decl   = "const" IDENT ":" type "=" expr ";" ;
 
-theorem_decl = "theorem" IDENT "(" [ params ] ")" ":" expr proof_block ;
-proof_block  = "{" { tactic } "}" ;      (* surface syntax provisional *)
-tactic       = IDENT [ expr ] ";" ;      (* provisional *)
+theorem_decl = "theorem" IDENT "(" [ params ] ")" ":" prop proof_block ;
+prop         = prop_imp ;
+prop_imp     = prop_or [ "->" prop_imp ] ;
+prop_or      = prop_and { "||" prop_and } ;
+prop_and     = prop_atom { "&&" prop_atom } ;
+prop_atom    = "true" | "false" | IDENT | "(" prop ")" ;
+proof_block  = "{" { proof_stmt } "}" ;
+proof_stmt   = "assume" IDENT ":" prop ";"
+             | "exact" IDENT ";"
+             | "intro" IDENT ":" prop proof_block
+             | "apply" IDENT "(" IDENT ")" ";"
+             | "split" proof_block proof_block
+             | "first" "(" IDENT ")" ";"
+             | "second" "(" IDENT ")" ";"
+             | "left" proof_block
+             | "right" proof_block
+             | "cases" IDENT "{" IDENT ":" prop "=>" proof_block ","
+                              IDENT ":" prop "=>" proof_block "}"
+             | "trivial" ";"
+             | "absurd" "(" IDENT ")" ";" ;
 
 block        = "{" { stmt } [ expr ] "}" ;
 stmt         = let_stmt | assign_stmt | expr ";" ;
@@ -276,3 +293,24 @@ Added in M8.5.
   is restricted; once the child expires, the parent is usable again.
 - Reads do not conflict with live loans in the current checker (documented
   limitation); borrow creation, writes and moves do.
+
+## 11. Theorems and proofs
+
+Added in M10.
+
+- `theorem NAME(params): prop { proof }` declares a theorem.
+- A parameter whose type is written `prop` declares an **atomic proposition**:
+  `theorem t(A: prop, B: prop): A -> B -> A { ... }`. Atoms have stable
+  structural identity (their names); other parameter types are rejected.
+- Propositions: `true`, `false`, atoms, `&&`, `||`, `->` (right-associative),
+  with the usual parentheses. These are QPT propositions, not host boolean
+  expressions; host expressions such as `a + 0 == a` are not supported.
+- Proof statements map one-to-one to QPT kernel rules:
+  `assume`/`exact` (context and assumption reference), `intro`/`apply`
+  (implication), `split`/`first`/`second` (conjunction), `left`/`right`/`cases`
+  (disjunction), `trivial` (truth), `absurd` (falsehood).
+- Assumption names resolve to the nearest enclosing binding and are translated
+  to the kernel's de Bruijn indices.
+- Elaboration is **not** verification: only the QPT kernel can mark a theorem
+  `VERIFIED`. A theorem with no proof is `UNPROVEN` (`W0301`); a proof rejected
+  by the kernel is `INVALID` (`E1006`).

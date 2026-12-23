@@ -1,33 +1,41 @@
 == ast ==
 (program
-  (theorem @1:1-3:2 name="add_zero"
+  (theorem @1:1-5:2 name="identity"
     (params
-      (param @1:18-1:24 name="a"
-        (type-path @1:21-1:24 name="Int")))
+      (param @1:18-1:25 name="A"
+        (type-path @1:21-1:25 name="prop")))
     (proposition
-      (binary @1:27-1:37 op="=="
-        (binary @1:27-1:32 op="+"
-          (path @1:27-1:28 name="a")
-          (int @1:31-1:32 value=0))
-        (path @1:36-1:37 name="a")))
-    (proof @1:38-3:2
-      (tactic @2:5-2:17 name="reflexivity")))
-  (theorem @5:1-8:2 name="add_comm"
+      (prop-imp @1:28-1:34
+        (prop-atom @1:28-1:29 name="A")
+        (prop-atom @1:33-1:34 name="A")))
+    (proof @1:35-5:2
+      (intro @2:5-4:6 name="a"
+        (prop-atom @2:14-2:15 name="A")
+        (proof @2:16-4:6
+          (exact @3:9-3:17 name="a")))))
+  (theorem @7:1-15:2 name="and_comm"
     (params
-      (param @5:18-5:24 name="a"
-        (type-path @5:21-5:24 name="Int"))
-      (param @5:26-5:32 name="b"
-        (type-path @5:29-5:32 name="Int")))
+      (param @7:18-7:25 name="A"
+        (type-path @7:21-7:25 name="prop"))
+      (param @7:27-7:34 name="B"
+        (type-path @7:30-7:34 name="prop")))
     (proposition
-      (binary @5:35-5:49 op="=="
-        (binary @5:35-5:40 op="+"
-          (path @5:35-5:36 name="a")
-          (path @5:39-5:40 name="b"))
-        (binary @5:44-5:49 op="+"
-          (path @5:44-5:45 name="b")
-          (path @5:48-5:49 name="a"))))
-    (proof @5:50-8:2
-      (tactic @6:5-6:17 name="induction"
-        (path @6:15-6:16 name="a"))
-      (tactic @7:5-7:10 name="simp"))))
+      (prop-imp @7:37-7:57
+        (prop-and @7:37-7:45
+          (prop-atom @7:38-7:39 name="A")
+          (prop-atom @7:43-7:44 name="B"))
+        (prop-and @7:49-7:57
+          (prop-atom @7:50-7:51 name="B")
+          (prop-atom @7:55-7:56 name="A"))))
+    (proof @7:58-15:2
+      (intro @8:5-14:6 name="h"
+        (prop-and @8:14-8:20
+          (prop-atom @8:14-8:15 name="A")
+          (prop-atom @8:19-8:20 name="B"))
+        (proof @8:21-14:6
+          (split @9:9-13:10
+            (proof @9:15-11:10
+              (second @10:13-10:23 name="h"))
+            (proof @11:11-13:10
+              (first @12:13-12:22 name="h"))))))))
 == diagnostics ==

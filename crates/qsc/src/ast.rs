@@ -164,22 +164,114 @@ pub struct ConstDecl {
 pub struct TheoremDecl {
     pub name: Ident,
     pub params: Vec<Param>,
-    pub proposition: Expr,
+    pub proposition: PropExpr,
     pub proof: ProofBlock,
     pub span: Span,
 }
 
+// ---------------------------------------------------------------------------
+// QPT propositions and proofs (M10)
+// ---------------------------------------------------------------------------
+
+/// A proposition written in the QPT surface syntax:
+/// `true`, `false`, atoms, `&&`, `||`, `->` and parentheses.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub struct ProofBlock {
-    pub tactics: Vec<Tactic>,
+pub struct PropExpr {
+    pub kind: PropExprKind,
     pub span: Span,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Tactic {
-    pub name: Ident,
-    pub arg: Option<Expr>,
+pub enum PropExprKind {
+    True,
+    False,
+    Atom(Ident),
+    And(Box<PropExpr>, Box<PropExpr>),
+    Or(Box<PropExpr>, Box<PropExpr>),
+    Imp(Box<PropExpr>, Box<PropExpr>),
+}
+
+/// A sequence of proof statements. Every proof block must either be empty or
+/// end with exactly one concluding statement; `assume` statements extend the
+/// context and produce no proof.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ProofBlock {
+    pub statements: Vec<ProofStmt>,
     pub span: Span,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum ProofStmt {
+    /// `assume name: prop;` - extends the proof context.
+    Assume {
+        name: Ident,
+        proposition: PropExpr,
+        span: Span,
+    },
+    /// `exact name;` - conclude with an assumption.
+    Exact { name: Ident, span: Span },
+    /// `intro name: prop { ... }` - implication introduction.
+    Intro {
+        name: Ident,
+        proposition: PropExpr,
+        body: ProofBlock,
+        span: Span,
+    },
+    /// `apply function(argument);` - implication elimination.
+    Apply {
+        function: Ident,
+        argument: Ident,
+        span: Span,
+    },
+    /// `split { ... } { ... }` - conjunction introduction.
+    Split {
+        left: ProofBlock,
+        right: ProofBlock,
+        span: Span,
+    },
+    /// `first(name);` - first component of a conjunction.
+    First { name: Ident, span: Span },
+    /// `second(name);` - second component of a conjunction.
+    Second { name: Ident, span: Span },
+    /// `left { ... }` - left injection of a disjunction.
+    Left { body: ProofBlock, span: Span },
+    /// `right { ... }` - right injection of a disjunction.
+    Right { body: ProofBlock, span: Span },
+    /// `cases scrutinee { left: A => { ... }, right: B => { ... } }` -
+    /// disjunction elimination.
+    Cases {
+        scrutinee: Ident,
+        left_name: Ident,
+        left_proposition: PropExpr,
+        left_body: ProofBlock,
+        right_name: Ident,
+        right_proposition: PropExpr,
+        right_body: ProofBlock,
+        span: Span,
+    },
+    /// `trivial;` - truth introduction.
+    Trivial { span: Span },
+    /// `absurd(name);` - falsehood elimination.
+    Absurd { name: Ident, span: Span },
+}
+
+impl ProofStmt {
+    pub fn span(&self) -> Span {
+        match self {
+            ProofStmt::Assume { span, .. }
+            | ProofStmt::Exact { span, .. }
+            | ProofStmt::Intro { span, .. }
+            | ProofStmt::Apply { span, .. }
+            | ProofStmt::Split { span, .. }
+            | ProofStmt::First { span, .. }
+            | ProofStmt::Second { span, .. }
+            | ProofStmt::Left { span, .. }
+            | ProofStmt::Right { span, .. }
+            | ProofStmt::Cases { span, .. }
+            | ProofStmt::Trivial { span }
+            | ProofStmt::Absurd { span, .. } => *span,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -612,21 +704,149 @@ fn write_theorem(decl: &TheoremDecl, p: &mut Printer, depth: usize) {
     }
     p.close();
     p.open(depth + 1, "proposition", None);
-    write_expr(&decl.proposition, p, depth + 2);
+    write_prop_expr(&decl.proposition, p, depth + 2);
     p.close();
-    write_proof(&decl.proof, p, depth + 1);
+    write_proof_block(&decl.proof, p, depth + 1);
     p.close();
 }
 
-fn write_proof(proof: &ProofBlock, p: &mut Printer, depth: usize) {
-    p.open(depth, "proof", Some(proof.span));
-    for tactic in &proof.tactics {
-        p.open(depth + 1, "tactic", Some(tactic.span));
-        p.field_str("name", &tactic.name.name);
-        if let Some(arg) = &tactic.arg {
-            write_expr(arg, p, depth + 2);
+fn write_prop_expr(prop: &PropExpr, p: &mut Printer, depth: usize) {
+    match &prop.kind {
+        PropExprKind::True => {
+            p.open(depth, "prop-true", Some(prop.span));
+            p.close();
         }
-        p.close();
+        PropExprKind::False => {
+            p.open(depth, "prop-false", Some(prop.span));
+            p.close();
+        }
+        PropExprKind::Atom(ident) => {
+            p.open(depth, "prop-atom", Some(prop.span));
+            p.field_str("name", &ident.name);
+            p.close();
+        }
+        PropExprKind::And(left, right) => {
+            p.open(depth, "prop-and", Some(prop.span));
+            write_prop_expr(left, p, depth + 1);
+            write_prop_expr(right, p, depth + 1);
+            p.close();
+        }
+        PropExprKind::Or(left, right) => {
+            p.open(depth, "prop-or", Some(prop.span));
+            write_prop_expr(left, p, depth + 1);
+            write_prop_expr(right, p, depth + 1);
+            p.close();
+        }
+        PropExprKind::Imp(left, right) => {
+            p.open(depth, "prop-imp", Some(prop.span));
+            write_prop_expr(left, p, depth + 1);
+            write_prop_expr(right, p, depth + 1);
+            p.close();
+        }
+    }
+}
+
+fn write_proof_block(block: &ProofBlock, p: &mut Printer, depth: usize) {
+    p.open(depth, "proof", Some(block.span));
+    for statement in &block.statements {
+        match statement {
+            ProofStmt::Assume {
+                name,
+                proposition,
+                span,
+            } => {
+                p.open(depth + 1, "assume", Some(*span));
+                p.field_str("name", &name.name);
+                write_prop_expr(proposition, p, depth + 2);
+                p.close();
+            }
+            ProofStmt::Exact { name, span } => {
+                p.open(depth + 1, "exact", Some(*span));
+                p.field_str("name", &name.name);
+                p.close();
+            }
+            ProofStmt::Intro {
+                name,
+                proposition,
+                body,
+                span,
+            } => {
+                p.open(depth + 1, "intro", Some(*span));
+                p.field_str("name", &name.name);
+                write_prop_expr(proposition, p, depth + 2);
+                write_proof_block(body, p, depth + 2);
+                p.close();
+            }
+            ProofStmt::Apply {
+                function,
+                argument,
+                span,
+            } => {
+                p.open(depth + 1, "apply", Some(*span));
+                p.field_str("function", &function.name);
+                p.field_str("argument", &argument.name);
+                p.close();
+            }
+            ProofStmt::Split { left, right, span } => {
+                p.open(depth + 1, "split", Some(*span));
+                write_proof_block(left, p, depth + 2);
+                write_proof_block(right, p, depth + 2);
+                p.close();
+            }
+            ProofStmt::First { name, span } => {
+                p.open(depth + 1, "first", Some(*span));
+                p.field_str("name", &name.name);
+                p.close();
+            }
+            ProofStmt::Second { name, span } => {
+                p.open(depth + 1, "second", Some(*span));
+                p.field_str("name", &name.name);
+                p.close();
+            }
+            ProofStmt::Left { body, span } => {
+                p.open(depth + 1, "left", Some(*span));
+                write_proof_block(body, p, depth + 2);
+                p.close();
+            }
+            ProofStmt::Right { body, span } => {
+                p.open(depth + 1, "right", Some(*span));
+                write_proof_block(body, p, depth + 2);
+                p.close();
+            }
+            ProofStmt::Cases {
+                scrutinee,
+                left_name,
+                left_proposition,
+                left_body,
+                right_name,
+                right_proposition,
+                right_body,
+                span,
+            } => {
+                p.open(depth + 1, "cases", Some(*span));
+                p.field_str("scrutinee", &scrutinee.name);
+                p.open(depth + 2, "left", None);
+                p.field_str("name", &left_name.name);
+                write_prop_expr(left_proposition, p, depth + 3);
+                write_proof_block(left_body, p, depth + 3);
+                p.close();
+                p.open(depth + 2, "right", None);
+                p.field_str("name", &right_name.name);
+                write_prop_expr(right_proposition, p, depth + 3);
+                write_proof_block(right_body, p, depth + 3);
+                p.close();
+                p.close();
+            }
+            ProofStmt::Trivial { span } => {
+                p.open(depth + 1, "trivial", Some(*span));
+                p.close();
+            }
+            ProofStmt::Absurd { name, span } => {
+                p.open(depth + 1, "absurd", Some(*span));
+                p.field_str("name", &name.name);
+                p.close();
+            }
+        }
     }
     p.close();
 }

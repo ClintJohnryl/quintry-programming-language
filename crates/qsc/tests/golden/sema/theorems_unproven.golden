@@ -1,0 +1,9 @@
+== hir ==
+(program
+  (module id=0 name="main" path="main.q"
+    (theorem @1:1-1:38 def=0 name="unproven" status="UNPROVEN")))
+== defs ==
+0 Theorem "unproven" module=0 @1:1-1:38
+
+== diagnostics ==
+W0301 warning: theorem is UNPROVEN: no proof was supplied at main.q:1:1-1:38

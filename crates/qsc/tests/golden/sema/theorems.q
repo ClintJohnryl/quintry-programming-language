@@ -1,3 +1,5 @@
-theorem refl(a: Int): a == a {
-    reflexivity;
+theorem identity(A: prop): A -> A {
+    intro a: A {
+        exact a;
+    }
 }

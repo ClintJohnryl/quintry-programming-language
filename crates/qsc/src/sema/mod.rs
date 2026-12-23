@@ -14,6 +14,7 @@
 //! The parser is not involved in any semantic decision; it only produced the
 //! AST consumed here.
 
+pub mod elaborate;
 pub mod exhaustiveness;
 pub mod infer;
 pub mod mono;

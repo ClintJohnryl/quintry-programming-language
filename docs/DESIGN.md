@@ -350,3 +350,13 @@ The compiler constructs obligations and records outcomes in HIR
 (`HirTheorem::status` ∈ `VERIFIED`/`INVALID`/`UNPROVEN`). No proof-term surface
 syntax exists yet, so theorems are `UNPROVEN` (`W0301`) - never `INVALID`. QRE
 will explain kernel results but cannot authorize them. See `docs/QPT.md`.
+
+## 16. QPT surface syntax and elaboration (M10, implemented)
+
+Theorem declarations carry QPT propositions (`true`, `false`, atoms declared by
+`prop`-typed parameters, `&&`, `||`, `->`) and structured proofs mapping
+one-to-one to kernel rules. A dedicated elaborator (`sema/elaborate.rs`,
+outside the trusted kernel) resolves names, translates them to de Bruijn
+indices, and builds kernel terms; `qpt::verify` then decides the status recorded
+in HIR: `VERIFIED`, `INVALID` (`E1006`) or `UNPROVEN` (`W0301`). Elaboration is
+not verification and can never mark a theorem verified.
