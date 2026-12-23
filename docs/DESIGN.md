@@ -237,3 +237,22 @@ aggregates. Its memory layout and internal ABI are documented in
 `mir/layout.rs` and is independent of the backend. The interpreter remains the
 semantic reference, and differential tests require both engines to agree on
 values and runtime errors. `Text` has no native representation yet.
+
+## 10. Mutation (M7, implemented)
+
+`let mut` bindings may be assigned (`place = value;`), where a place is a local
+or a nested field of one. Assignment is a statement: it evaluates the right-hand
+side exactly once, writes through the resolved place, and yields `Unit`.
+Parameters are immutable, and shadowing creates an independent binding with its
+own mutability.
+
+The pipeline keeps *places* and *values* distinct: the parser accepts the
+syntactic form, HIR resolves the destination into `HirPlace` (root local plus
+field projections) and enforces root mutability (`E0801`) and target validity
+(`E0802`), MIR reuses `Place`/`Assign`, the interpreter writes through
+projections, and Cranelift stores at the layout-computed offsets. MIR does not
+carry source-level mutability: lowering also writes compiler-generated
+temporaries.
+
+There is no borrow checker yet: aliasing through references is not restricted,
+and mutable references are not implemented.

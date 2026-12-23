@@ -1913,4 +1913,36 @@ mod tests {
             ),
         }
     }
+
+    #[test]
+    fn mutation_agrees() {
+        assert_agree("fn main() -> Int { let mut x = 1; x = x + 2; x = x * 3; x }");
+        assert_agree(
+            "fn main() -> Int { \
+                 let mut sum = 0; \
+                 let mut i = 1; \
+                 while i <= 5 { sum = sum + i; i = i + 1; }; \
+                 sum }",
+        );
+        assert_agree(
+            "struct P { x: Int, y: Int } \
+             fn main() -> Int { let mut p = P { x: 1, y: 2 }; p.x = 10; p.y = 20; p.x + p.y }",
+        );
+        assert_agree(
+            "struct Inner { v: Int } struct Outer { inner: Inner } \
+             fn main() -> Int { \
+                 let mut o = Outer { inner: Inner { v: 1 } }; \
+                 o.inner.v = 42; \
+                 o.inner.v }",
+        );
+        assert_agree(
+            "struct Pair<T> { first: T, second: T } \
+             fn main() -> Int { \
+                 let mut p = Pair { first: 1, second: 2 }; \
+                 p.second = 10; \
+                 p.first + p.second }",
+        );
+        // Runtime errors in an assignment's right-hand side agree.
+        assert_agree("fn main() -> Int { let mut x = 0; x = 1 / 0; x }");
+    }
 }

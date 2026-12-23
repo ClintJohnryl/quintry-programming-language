@@ -24,6 +24,8 @@
 //! - Calls require a function type; argument count and types must match.
 //! - `let` without an annotation takes the initializer's type.
 //! - Struct literals require every field exactly once.
+//! - Only `let mut` bindings (and fields of them) may be assigned; parameters
+//!   are immutable and shadowing creates an independent binding.
 //!
 //! Types that are already invalid (`Type::Error`) propagate silently to avoid
 //! cascading diagnostics.
@@ -33,10 +35,10 @@ use std::collections::HashMap;
 use crate::ast::{self, BinaryOp, ExprKind, Item, UnaryOp};
 use crate::diag::{Diag, LineIndex, Span};
 use crate::hir::{
-    DefId, DefInfo, DefKind, HirBlock, HirConst, HirEnum, HirExpr, HirExprKind, HirField,
-    HirFieldInit, HirFn, HirItem, HirLet, HirMatchArm, HirModule, HirParam, HirPattern,
-    HirPatternKind, HirProgram, HirStmt, HirStruct, HirTheorem, HirTypeAlias, HirVariant, LocalId,
-    LocalInfo, ModuleId, ParamId, ParamRef, Type,
+    DefId, DefInfo, DefKind, HirAssign, HirBlock, HirConst, HirEnum, HirExpr, HirExprKind,
+    HirField, HirFieldInit, HirFn, HirItem, HirLet, HirMatchArm, HirModule, HirParam, HirPattern,
+    HirPatternKind, HirPlace, HirProgram, HirProjection, HirStmt, HirStruct, HirTheorem,
+    HirTypeAlias, HirVariant, LocalId, LocalInfo, ModuleId, ParamId, ParamRef, Type,
 };
 
 use super::SemaDiagnostic;
@@ -639,6 +641,11 @@ impl Checker<'_> {
         for stmt in &block.statements {
             match stmt {
                 ast::Stmt::Let(let_stmt) => stmts.push(HirStmt::Let(self.check_let(ctx, let_stmt))),
+                ast::Stmt::Assign(assign) => {
+                    if let Some(assign) = self.check_assign(ctx, assign) {
+                        stmts.push(HirStmt::Assign(assign));
+                    }
+                }
                 ast::Stmt::Expr(expr) => stmts.push(HirStmt::Expr(self.check_expr(ctx, expr))),
             }
         }
@@ -680,6 +687,125 @@ impl Checker<'_> {
             ty,
             init,
             span: stmt.span,
+        }
+    }
+
+    /// Checks `place = value;`: resolves the destination place, enforces root
+    /// mutability, checks the value exactly once and returns a typed
+    /// assignment. Returns `None` when the place could not be resolved.
+    fn check_assign(&mut self, ctx: &mut FnCtx, stmt: &ast::AssignStmt) -> Option<HirAssign> {
+        let place = self.resolve_place(ctx, &stmt.target);
+        // Check the right-hand side even if the place is invalid, so the
+        // user gets all independent errors at once.
+        let value = self.check_expr(ctx, &stmt.value);
+        let place = place?;
+
+        if !ctx.local(place.local).mutable {
+            let binding = ctx.local(place.local);
+            let name = binding.name.clone();
+            let location = self.location(self.module, binding.span);
+            self.error_with_note(
+                "E0801",
+                stmt.target.span,
+                format!("cannot assign to immutable binding `{name}`"),
+                format!("the binding at {location} is not declared `mut`"),
+            );
+        }
+        self.coerce(&place.ty, &value.ty, stmt.value.span, "the assigned value");
+        Some(HirAssign {
+            place,
+            value,
+            span: stmt.span,
+        })
+    }
+
+    /// Resolves an assignment target into a place (local + field projections).
+    fn resolve_place(&mut self, ctx: &FnCtx, target: &ast::Expr) -> Option<HirPlace> {
+        match &target.kind {
+            ExprKind::Path(path) if path.segments.len() == 1 && path.generic_args.is_empty() => {
+                match ctx.lookup(&path.segments[0].name) {
+                    Some(local) => Some(HirPlace {
+                        local,
+                        projection: Vec::new(),
+                        ty: ctx.local(local).ty.clone(),
+                        span: target.span,
+                    }),
+                    None => {
+                        self.error(
+                            "E0301",
+                            target.span,
+                            format!("cannot find `{}` in this scope", path.segments[0].name),
+                        );
+                        None
+                    }
+                }
+            }
+            ExprKind::Field { base, field } => {
+                let base = self.resolve_place(ctx, base)?;
+                match &base.ty {
+                    Type::Adt { def, args } => {
+                        let subst: HashMap<ParamId, Type> = self
+                            .resolution
+                            .def(*def)
+                            .generic_params
+                            .iter()
+                            .copied()
+                            .zip(args.iter().cloned())
+                            .collect();
+                        let fields = self.struct_fields[def.0 as usize].clone();
+                        match fields {
+                            Some(fields) => match fields.iter().find(|f| f.name == field.name) {
+                                Some(found) => {
+                                    let mut projection = base.projection;
+                                    projection.push(HirProjection::Field(found.index));
+                                    Some(HirPlace {
+                                        local: base.local,
+                                        projection,
+                                        ty: found.ty.substitute(&subst),
+                                        span: target.span,
+                                    })
+                                }
+                                None => {
+                                    self.error(
+                                        "E0309",
+                                        field.span,
+                                        format!(
+                                            "type `{}` has no field `{}`",
+                                            self.resolution.def(*def).name,
+                                            field.name
+                                        ),
+                                    );
+                                    None
+                                }
+                            },
+                            None => {
+                                self.error(
+                                    "E0309",
+                                    field.span,
+                                    format!(
+                                        "type `{}` has no fields",
+                                        self.resolution.def(*def).name
+                                    ),
+                                );
+                                None
+                            }
+                        }
+                    }
+                    Type::Error => None,
+                    other => {
+                        self.error("E0309", field.span, format!("type `{other}` has no fields"));
+                        None
+                    }
+                }
+            }
+            _ => {
+                self.error(
+                    "E0802",
+                    target.span,
+                    "invalid assignment target: expected a local variable or a field of one",
+                );
+                None
+            }
         }
     }
 
@@ -2259,6 +2385,67 @@ mod tests {
     fn bindings_are_scoped_to_the_arm() {
         let out = analyze_one("fn main(x: Int) -> Int { match x { n => n }; n }");
         assert!(codes(&out).contains(&"E0301"), "{:?}", out.diagnostics);
+    }
+
+    #[test]
+    fn assignment_updates_mutable_binding() {
+        assert_ok("fn main() -> Int { let mut x = 1; x = 2; x }");
+    }
+
+    #[test]
+    fn assignment_to_immutable_binding_is_rejected() {
+        let out = analyze_one("fn main() { let x = 1; x = 2; }");
+        assert!(codes(&out).contains(&"E0801"), "{:?}", out.diagnostics);
+    }
+
+    #[test]
+    fn shadowing_resets_mutability() {
+        let out = analyze_one("fn main() { let mut x = 1; let x = 2; x = 3; }");
+        assert!(codes(&out).contains(&"E0801"), "{:?}", out.diagnostics);
+    }
+
+    #[test]
+    fn parameters_are_immutable() {
+        let out = analyze_one("fn main(x: Int) { x = 1; }");
+        assert!(codes(&out).contains(&"E0801"), "{:?}", out.diagnostics);
+    }
+
+    #[test]
+    fn assignment_to_unknown_variable_is_rejected() {
+        let out = analyze_one("fn main() { missing = 1; }");
+        assert!(codes(&out).contains(&"E0301"), "{:?}", out.diagnostics);
+    }
+
+    #[test]
+    fn invalid_assignment_targets_are_rejected() {
+        let out = analyze_one("fn main() { 10 = 1; }");
+        assert!(codes(&out).contains(&"E0802"), "{:?}", out.diagnostics);
+        let out = analyze_one("fn f() -> Int { 1 } fn main() { f() = 1; }");
+        assert!(codes(&out).contains(&"E0802"), "{:?}", out.diagnostics);
+    }
+
+    #[test]
+    fn field_assignment_requires_mutable_root() {
+        let out = analyze_one("struct P { x: Int } fn main() { let p = P { x: 1 }; p.x = 2; }");
+        assert!(codes(&out).contains(&"E0801"), "{:?}", out.diagnostics);
+    }
+
+    #[test]
+    fn field_assignment_type_mismatch() {
+        let out =
+            analyze_one("struct P { x: Int } fn main() { let mut p = P { x: 1 }; p.x = true; }");
+        assert!(codes(&out).contains(&"E0304"), "{:?}", out.diagnostics);
+    }
+
+    #[test]
+    fn assignment_records_a_place_in_hir() {
+        let out = assert_ok("struct P { x: Int } fn main() { let mut p = P { x: 1 }; p.x = 2; }");
+        let main = fn_named(&out, "main");
+        let HirStmt::Assign(assign) = main.body.stmts.last().unwrap() else {
+            panic!("expected an assignment");
+        };
+        assert_eq!(assign.place.projection.len(), 1);
+        assert_eq!(assign.place.ty, Type::Int);
     }
 
     fn fn_named<'a>(out: &'a SemaOutput, name: &str) -> &'a HirFn {

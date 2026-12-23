@@ -704,7 +704,17 @@ impl<'src> Parser<'src> {
                 statements.push(Stmt::Let(self.parse_let()));
             } else {
                 let expr = self.parse_expr();
-                if self.eat(Semi).is_some() {
+                if self.eat(Eq).is_some() {
+                    // `place = value;` - the target is validated later.
+                    let value = self.parse_expr();
+                    self.expect(Semi);
+                    let span = expr.span.join(self.prev_span());
+                    statements.push(Stmt::Assign(AssignStmt {
+                        target: expr,
+                        value,
+                        span,
+                    }));
+                } else if self.eat(Semi).is_some() {
                     statements.push(Stmt::Expr(expr));
                 } else if self.at(RBrace) {
                     tail = Some(Box::new(expr));
@@ -1763,6 +1773,20 @@ mod tests {
         let src = "fn main() { café }";
         let program = parse_ok(src);
         assert_eq!(&src[tail_expr(&program).span.range()], "café");
+    }
+
+    #[test]
+    fn assignment_statements() {
+        let program = parse_ok("fn main() { let mut x = 1; x = 2; }");
+        let f = only_fn(&program);
+        assert!(matches!(f.body.statements[1], Stmt::Assign(_)));
+    }
+
+    #[test]
+    fn equality_remains_an_expression() {
+        let program = parse_ok("fn main(c: Bool) { c == true; }");
+        let f = only_fn(&program);
+        assert!(matches!(f.body.statements[0], Stmt::Expr(_)));
     }
 
     #[test]

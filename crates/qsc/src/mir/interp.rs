@@ -956,4 +956,63 @@ mod tests {
     fn match_as_statement() {
         assert_eq!(int("fn main() -> Int { match 1 { _ => 2, }; 5 }"), 5);
     }
+
+    #[test]
+    fn mutable_bindings() {
+        assert_eq!(
+            int("fn main() -> Int { let mut x = 1; x = x + 2; x = x * 3; x }"),
+            9
+        );
+        assert_eq!(
+            run("fn main() -> Bool { let mut b = true; b = !b; b }").unwrap(),
+            Value::Bool(false)
+        );
+    }
+
+    #[test]
+    fn struct_field_mutation() {
+        assert_eq!(
+            int("struct P { x: Int, y: Int } \
+                 fn main() -> Int { let mut p = P { x: 1, y: 2 }; p.x = 10; p.y = 20; p.x + p.y }"),
+            30
+        );
+    }
+
+    #[test]
+    fn nested_field_mutation() {
+        assert_eq!(
+            int("struct Inner { v: Int } struct Outer { inner: Inner } \
+                 fn main() -> Int { \
+                     let mut o = Outer { inner: Inner { v: 1 } }; \
+                     o.inner.v = 42; \
+                     o.inner.v }"),
+            42
+        );
+    }
+
+    #[test]
+    fn mutation_in_loops() {
+        assert_eq!(
+            int("fn main() -> Int { \
+                     let mut sum = 0; \
+                     let mut i = 1; \
+                     while i <= 5 { sum = sum + i; i = i + 1; }; \
+                     sum }"),
+            15
+        );
+    }
+
+    #[test]
+    fn mutation_in_branches() {
+        assert_eq!(
+            int("fn main() -> Int { let mut x = 1; if true { x = 2; } else { x = 3; }; x }"),
+            2
+        );
+    }
+
+    #[test]
+    fn assignment_rhs_runtime_error() {
+        let error = run("fn main() -> Int { let mut x = 0; x = 1 / 0; x }").unwrap_err();
+        assert_eq!(error.kind, RuntimeErrorKind::DivisionByZero);
+    }
 }

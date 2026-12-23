@@ -467,6 +467,16 @@ impl Monomorphizer<'_> {
                     span: stmt.span,
                 }),
                 HirStmt::Expr(expr) => HirStmt::Expr(self.rewrite_expr(expr, subst)),
+                HirStmt::Assign(stmt) => HirStmt::Assign(crate::hir::HirAssign {
+                    place: crate::hir::HirPlace {
+                        local: stmt.place.local,
+                        projection: stmt.place.projection.clone(),
+                        ty: self.rewrite_type(&stmt.place.ty, subst),
+                        span: stmt.place.span,
+                    },
+                    value: self.rewrite_expr(&stmt.value, subst),
+                    span: stmt.span,
+                }),
             })
             .collect();
         let tail = block

@@ -295,6 +295,12 @@ impl Lowerer<'_> {
                 HirStmt::Expr(expr) => {
                     self.lower_expr(builder, expr);
                 }
+                HirStmt::Assign(stmt) => {
+                    let value = self.lower_expr(builder, &stmt.value);
+                    let operand = read_operand(builder, value);
+                    let place = self.lower_assign_place(builder, &stmt.place);
+                    builder.assign(place, Rvalue::Use(operand), stmt.span);
+                }
             }
         }
         if builder.unreachable {
@@ -668,6 +674,33 @@ impl Lowerer<'_> {
         if builder.locals[dest.0 as usize].ty == MirType::Unit {
             self.assign_const(builder, dest, ConstValue::Unit, span);
         }
+    }
+
+    /// Maps a resolved HIR place to a MIR place.
+    fn lower_assign_place(&mut self, builder: &FnBuilder, place: &crate::hir::HirPlace) -> Place {
+        let local = match builder.local_map.get(&place.local).copied() {
+            Some(local) => local,
+            None => {
+                self.diagnostics.push(SemaDiagnostic {
+                    module: self.module,
+                    diag: crate::diag::Diag::error(
+                        "E0403",
+                        place.span,
+                        "internal: assignment place has no MIR local",
+                    ),
+                });
+                LocalId(0)
+            }
+        };
+        let mut projection = Vec::new();
+        for item in &place.projection {
+            match item {
+                crate::hir::HirProjection::Field(index) => {
+                    projection.push(Projection::Field(*index));
+                }
+            }
+        }
+        Place { local, projection }
     }
 
     fn lower_match(

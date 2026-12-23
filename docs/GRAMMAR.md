@@ -114,7 +114,9 @@ proof_block  = "{" { tactic } "}" ;      (* surface syntax provisional *)
 tactic       = IDENT [ expr ] ";" ;      (* provisional *)
 
 block        = "{" { stmt } [ expr ] "}" ;
-stmt         = let_stmt | expr ";" ;
+stmt         = let_stmt | assign_stmt | expr ";" ;
+assign_stmt  = place "=" expr ";" ;
+place        = IDENT { "." IDENT } ;
 let_stmt     = "let" [ "mut" ] IDENT [ ":" type ] "=" expr ";" ;
 
 expr         = if_expr | match_expr | while_expr | return_expr
@@ -232,3 +234,27 @@ Semantics:
   (`E0703`).
 - Generic code is monomorphized before MIR lowering; there is no runtime
   generic dispatch.
+
+## 9. Mutation
+
+Added in M7.
+
+- `let mut x = ...;` declares a mutable binding; `let x = ...;` is immutable.
+- Assignment is a statement: `place = expr;` where
+  `place = IDENT { "." IDENT }` (a local or a nested field of one).
+- The right-hand side is evaluated exactly once and must be type-compatible
+  with the place. Assignment has type `Unit` and produces no value.
+- Field assignment requires the *root* binding to be mutable.
+- Function parameters are immutable.
+- Shadowing creates an independent binding with its own mutability.
+- Invalid targets (`10 = x;`, `f() = x;`) are rejected.
+- There is no compound assignment, no indexing, and no mutable references
+  yet (those belong to the ownership/borrowing milestone).
+
+```q
+fn main() {
+    let mut player = Player { health: 100, score: 0 };
+    player.health = 75;
+    player.score = 10;
+}
+```

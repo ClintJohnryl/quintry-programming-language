@@ -225,7 +225,17 @@ pub struct Block {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Stmt {
     Let(LetStmt),
+    Assign(AssignStmt),
     Expr(Expr),
+}
+
+/// `place = value;` - the target is validated as a place during semantic
+/// analysis.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct AssignStmt {
+    pub target: Expr,
+    pub value: Expr,
+    pub span: Span,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -689,6 +699,16 @@ fn write_block(block: &Block, p: &mut Printer, depth: usize) {
                     p.close();
                 }
                 write_expr(&stmt.init, p, depth + 2);
+                p.close();
+            }
+            Stmt::Assign(stmt) => {
+                p.open(depth + 1, "assign", Some(stmt.span));
+                p.open(depth + 2, "target", None);
+                write_expr(&stmt.target, p, depth + 3);
+                p.close();
+                p.open(depth + 2, "value", None);
+                write_expr(&stmt.value, p, depth + 3);
+                p.close();
                 p.close();
             }
             Stmt::Expr(expr) => {

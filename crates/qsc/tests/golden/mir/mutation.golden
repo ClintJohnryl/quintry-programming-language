@@ -1,0 +1,79 @@
+== mir ==
+adt 0 struct Point {
+    field 0: Int;
+    field 1: Int;
+}
+
+fn 0 main() -> Int {
+    let _0: Int;
+    let _1: Point; // p
+    let _2: Int;
+    let _3: Int;
+    let _4: Int;
+    let _5: Int;
+    let _6: Int;
+    let _7: Point;
+    let _8: Int;
+    let _9: Int; // total
+    let _10: Int; // i
+    let _11: Unit;
+    let _12: Bool;
+    let _13: Int;
+    let _14: Int;
+    let _15: Unit;
+    let _16: Int;
+    let _17: Int;
+    let _18: Int;
+    let _19: Int;
+    let _20: Int;
+    let _21: Int;
+    let _22: Int;
+    let _23: Int;
+    let _24: Point;
+
+    block 0 {
+        _2 = const 1;
+        _3 = const 2;
+        _1 = Point{move _2, move _3};
+        _4 = const 10;
+        _1.0 = copy _4;
+        _7 = move _1;
+        _6 = copy _7.0;
+        _8 = const 5;
+        _5 = move _6 + move _8;
+        _1.1 = copy _5;
+        _9 = const 0;
+        _10 = const 0;
+        goto -> block 1;
+    }
+
+    block 1 {
+        _13 = copy _10;
+        _14 = const 3;
+        _12 = move _13 < move _14;
+        branch move _12 -> [block 2, block 3];
+    }
+
+    block 2 {
+        _17 = copy _9;
+        _18 = copy _10;
+        _16 = move _17 + move _18;
+        _9 = copy _16;
+        _20 = copy _10;
+        _21 = const 1;
+        _19 = move _20 + move _21;
+        _10 = copy _19;
+        _15 = const ();
+        goto -> block 1;
+    }
+
+    block 3 {
+        _11 = const ();
+        _22 = copy _9;
+        _24 = move _1;
+        _23 = copy _24.1;
+        _0 = move _22 + move _23;
+        return move _0;
+    }
+}
+== diagnostics ==

@@ -414,7 +414,31 @@ pub struct HirBlock {
 #[derive(Clone, Debug)]
 pub enum HirStmt {
     Let(HirLet),
+    Assign(HirAssign),
     Expr(HirExpr),
+}
+
+/// `place = value;` with a resolved destination place.
+#[derive(Clone, Debug)]
+pub struct HirAssign {
+    pub place: HirPlace,
+    pub value: HirExpr,
+    pub span: Span,
+}
+
+/// A resolved writable location: a local plus field projections. Independent
+/// of any expression representation.
+#[derive(Clone, Debug)]
+pub struct HirPlace {
+    pub local: LocalId,
+    pub projection: Vec<HirProjection>,
+    pub ty: Type,
+    pub span: Span,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum HirProjection {
+    Field(u32),
 }
 
 #[derive(Clone, Debug)]
@@ -769,6 +793,24 @@ fn write_block(p: &mut Printer, block: &HirBlock, depth: usize) {
                 p.field_raw("mutable", stmt.mutable);
                 p.field_type("type", &stmt.ty);
                 write_expr(p, &stmt.init, depth + 2);
+                p.close();
+            }
+            HirStmt::Assign(stmt) => {
+                p.open(depth + 1, "assign", Some(stmt.span));
+                p.open(depth + 2, "place", Some(stmt.place.span));
+                p.field_raw("local", stmt.place.local.0);
+                p.field_type("type", &stmt.place.ty);
+                for projection in &stmt.place.projection {
+                    match projection {
+                        HirProjection::Field(index) => {
+                            p.field_raw("field", index);
+                        }
+                    }
+                }
+                p.close();
+                p.open(depth + 2, "value", None);
+                write_expr(p, &stmt.value, depth + 3);
+                p.close();
                 p.close();
             }
             HirStmt::Expr(expr) => {

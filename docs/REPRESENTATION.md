@@ -108,6 +108,9 @@ size 16, align 8
   Ownership and drops are a later milestone.
 - Aggregate construction writes fields into the destination; extraction reads
   fields.
+- Assignment (M7) writes through places: scalar stores for scalar places and
+  field-wise copies for aggregate places. The previous value is overwritten
+  without drop glue.
 - Arguments are passed indirectly without copying into the callee.
 - There are no destructors or drop glue.
 - Padding and inactive enum payload bytes may contain uninitialized data; they

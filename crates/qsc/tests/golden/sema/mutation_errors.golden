@@ -1,0 +1,35 @@
+== hir ==
+(program
+  (module id=0 name="main" path="main.q"
+    (struct @1:1-3:2 def=0 name="Point"
+      (field @2:5-2:11 index=0 name="x" type=Int))
+    (fn @5:1-11:2 def=1 name="main" ret=Unit
+      (params)
+      (locals
+        (local @6:9-6:10 id=0 name="p" mutable=false type=Adt(0))
+        (local @8:9-8:10 id=1 name="q" mutable=false type=Int))
+      (block @5:11-11:2 type=Unit
+        (let @6:5-6:28 local=0 name="p" mutable=false type=Adt(0)
+          (struct-expr @6:13-6:27 type=Adt(0) def=0
+            (field-init @6:21-6:25 index=0 name="x"
+              (int @6:24-6:25 type=Int value=1))))
+        (assign @7:5-7:13
+          (place @7:5-7:8 local=0 type=Int field=0)
+          (value
+            (int @7:11-7:12 type=Int value=2)))
+        (let @8:5-8:15 local=1 name="q" mutable=false type=Int
+          (int @8:13-8:14 type=Int value=1))
+        (assign @9:5-9:11
+          (place @9:5-9:6 local=1 type=Int)
+          (value
+            (int @9:9-9:10 type=Int value=2)))))))
+== defs ==
+0 Struct "Point" module=0 @1:1-3:2
+1 Fn "main" module=0 @5:1-11:2
+
+== diagnostics ==
+E0801 error: cannot assign to immutable binding `p` at main.q:7:5-7:8
+  note: the binding at 6:9-6:10 is not declared `mut`
+E0801 error: cannot assign to immutable binding `q` at main.q:9:5-9:6
+  note: the binding at 8:9-8:10 is not declared `mut`
+E0802 error: invalid assignment target: expected a local variable or a field of one at main.q:10:5-10:7
