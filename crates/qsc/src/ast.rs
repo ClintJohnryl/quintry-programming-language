@@ -332,6 +332,8 @@ pub enum UnaryOp {
     Not,
     Ref,
     RefMut,
+    /// `*operand`
+    Deref,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -742,6 +744,7 @@ fn unary_op_str(op: UnaryOp) -> &'static str {
         UnaryOp::Not => "!",
         UnaryOp::Ref => "&",
         UnaryOp::RefMut => "&mut",
+        UnaryOp::Deref => "*",
     }
 }
 

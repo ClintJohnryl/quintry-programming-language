@@ -134,7 +134,8 @@ continue_expr= "continue" ;
 binary_expr  = unary_expr { binop unary_expr } ;
 binop        = "||" | "&&" | "==" | "!=" | "<" | "<=" | ">" | ">="
              | "+" | "-" | "*" | "/" | "%" ;
-unary_expr   = [ "-" | "!" | "&" [ "mut" ] ] postfix_expr ;
+unary_expr   = [ "-" | "!" | "&" [ "mut" ] ] deref_expr ;
+deref_expr   = { "*" } postfix_expr ;
 postfix_expr = primary_expr { call_suffix | field_suffix } ;
 call_suffix  = "(" [ args ] ")" ;
 args         = expr { "," expr } [ "," ] ;
@@ -174,7 +175,7 @@ Lowest to highest; all binary operators are left-associative in v0.1:
 | 3 | `==` `!=` `<` `<=` `>` `>=` |
 | 4 | `+` `-` |
 | 5 | `*` `/` `%` |
-| 6 | unary `-` `!` `&` `&mut` |
+| 6 | unary `-` `!` `&` `&mut` `*` (dereference) |
 | 7 | postfix call, field access |
 
 ## 5. Modules and entry point
@@ -258,3 +259,20 @@ fn main() {
     player.score = 10;
 }
 ```
+
+## 10. Dereferencing and reborrowing
+
+Added in M8.5.
+
+- `*place` reads through a reference (`&T` or `&mut T`).
+- `*place = value;` writes through a **mutable** reference (`&mut T` only).
+  Writing through `&T` is an error (`E0917`).
+- `&*r` and `&mut *r` are reborrows: a new loan derived from `r`'s loan.
+  `&mut *r` requires `r: &mut T` (or a chain of mutable dereferences);
+  a mutable reborrow from a shared reference is `E0910`.
+- Dereference chains (`**r`) are allowed; field projections compose with
+  dereferences (`(*r).field`, `r.field` is not auto-deref).
+- While a child (reborrow) loan is live, access through the parent reference
+  is restricted; once the child expires, the parent is usable again.
+- Reads do not conflict with live loans in the current checker (documented
+  limitation); borrow creation, writes and moves do.

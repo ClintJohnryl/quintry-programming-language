@@ -320,6 +320,19 @@ stack slots, aggregates are already addressable, and `Rvalue::Ref` lowers to
 the place's address (including nested field offsets). References are
 pointer-sized scalars in the ABI; mutability stays static.
 
-Because the grammar still has no dereference operator, reference identity is
-not observable from source: the runtime accessors are exercised by tests, and
-reborrowing/dereferencing should be designed together in a later milestone.
+M8.5 added `*place` and reborrowing, so the runtime accessors now back real
+dereference expressions (see section 14).
+
+## 14. Dereferencing and reborrowing (M8.5, implemented)
+
+`*place` is a place expression: MIR gains `Projection::Deref`, validated to
+require a reference type and resolved by the interpreter across stack frames
+and by Cranelift by loading the pointer. Reads through shared or mutable
+references are allowed; writes require `&mut` at every dereference (`E0917`
+for assignment, `E0910` for `&mut *r`). Reborrows (`&*r`, `&mut *r`) create
+child loans: the checker records each loan's parents and resolves its target
+places through them, so parent and child share one place for conflict
+purposes. Parent loans are suspended while a child is live and restored when
+it expires; accesses through a dereference are resolved the same way. Places
+with unresolvable provenance fall back to a conservative "unknown" target that
+conflicts with everything.

@@ -204,6 +204,18 @@ impl Validator<'_> {
                         return None;
                     }
                 },
+                Projection::Deref => {
+                    downcast = None;
+                    match &ty {
+                        MirType::Ref { inner, .. } => ty = (**inner).clone(),
+                        MirType::Error => return None,
+                        other => {
+                            let rendered = self.program.type_text(other);
+                            self.error(None, format!("cannot dereference `{rendered}`"));
+                            return None;
+                        }
+                    }
+                }
                 Projection::Field(index) => {
                     let next = match &ty {
                         MirType::Tuple(elems) => {

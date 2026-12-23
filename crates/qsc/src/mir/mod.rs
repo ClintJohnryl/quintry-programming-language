@@ -202,6 +202,8 @@ pub enum Projection {
     /// Enum variant downcast: must precede projections into that variant's
     /// payload. Does not change the nominal type.
     Downcast(u32),
+    /// Dereference a reference place.
+    Deref,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -432,6 +434,9 @@ impl MirProgram {
                 }
                 Projection::Downcast(index) => {
                     let _ = write!(out, "#{index}");
+                }
+                Projection::Deref => {
+                    let _ = write!(out, ".*");
                 }
             }
         }

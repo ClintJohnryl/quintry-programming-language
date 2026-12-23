@@ -700,7 +700,25 @@ impl Checker<'_> {
         let value = self.check_expr(ctx, &stmt.value);
         let place = place?;
 
-        if !ctx.local(place.local).mutable {
+        let has_deref = place
+            .projection
+            .iter()
+            .any(|projection| matches!(projection, HirProjection::Deref { .. }));
+        if has_deref {
+            // Writing through a reference requires `&mut` at every level;
+            // the binding itself need not be `mut`.
+            if place
+                .projection
+                .iter()
+                .any(|projection| matches!(projection, HirProjection::Deref { mutable: false }))
+            {
+                self.error(
+                    "E0917",
+                    stmt.target.span,
+                    "cannot write through a shared reference",
+                );
+            }
+        } else if !ctx.local(place.local).mutable {
             let binding = ctx.local(place.local);
             let name = binding.name.clone();
             let location = self.location(self.module, binding.span);
@@ -794,6 +812,33 @@ impl Checker<'_> {
                     Type::Error => None,
                     other => {
                         self.error("E0309", field.span, format!("type `{other}` has no fields"));
+                        None
+                    }
+                }
+            }
+            ExprKind::Unary {
+                op: UnaryOp::Deref,
+                operand,
+            } => {
+                let base = self.resolve_place(ctx, operand)?;
+                match &base.ty {
+                    Type::Ref { mutable, inner } => {
+                        let mut projection = base.projection;
+                        projection.push(HirProjection::Deref { mutable: *mutable });
+                        Some(HirPlace {
+                            local: base.local,
+                            projection,
+                            ty: (**inner).clone(),
+                            span: target.span,
+                        })
+                    }
+                    Type::Error => None,
+                    other => {
+                        self.error(
+                            "E0307",
+                            target.span,
+                            format!("cannot dereference `{other}`: not a reference"),
+                        );
                         None
                     }
                 }
@@ -999,10 +1044,10 @@ impl Checker<'_> {
                 self.expr(HirExprKind::Continue, Type::Never, span)
             }
             ExprKind::Unary { op, operand } => {
-                if *op == UnaryOp::RefMut {
-                    self.check_mutable_borrow(ctx, operand);
-                }
                 let operand = self.check_expr(ctx, operand);
+                if *op == UnaryOp::RefMut {
+                    self.check_mutable_borrow(ctx, &operand);
+                }
                 let ty = match op {
                     UnaryOp::Neg => {
                         if !matches!(operand.ty, Type::Int | Type::Error) {
@@ -1034,6 +1079,18 @@ impl Checker<'_> {
                             }
                         }
                     }
+                    UnaryOp::Deref => match &operand.ty {
+                        Type::Ref { inner, .. } => (**inner).clone(),
+                        Type::Error => Type::Error,
+                        other => {
+                            self.error(
+                                "E0307",
+                                operand.span,
+                                format!("cannot dereference `{other}`: not a reference"),
+                            );
+                            Type::Error
+                        }
+                    },
                 };
                 self.expr(
                     HirExprKind::Unary {
@@ -1819,22 +1876,46 @@ impl Checker<'_> {
         (ret.substitute(&subst), type_args)
     }
 
-    fn check_mutable_borrow(&mut self, ctx: &FnCtx, operand: &ast::Expr) {
-        // Only local places have a binding to check; temporaries and items
-        // have no mutability.
-        let Some(root) = place_root_local(ctx, operand) else {
-            return;
-        };
-        if !ctx.local(root).mutable {
-            let binding = ctx.local(root);
-            let name = binding.name.clone();
-            let location = self.location(self.module, binding.span);
-            self.error_with_note(
-                "E0910",
-                operand.span,
-                format!("cannot borrow `{name}` as mutable: the binding is not declared `mut`"),
-                format!("the binding at {location} is immutable"),
-            );
+    fn check_mutable_borrow(&mut self, ctx: &FnCtx, operand: &HirExpr) {
+        let mut current = operand;
+        let mut saw_deref = false;
+        loop {
+            match &current.kind {
+                HirExprKind::Field { base, .. } => current = base,
+                HirExprKind::Unary {
+                    op: UnaryOp::Deref,
+                    operand: inner,
+                } => {
+                    saw_deref = true;
+                    if !matches!(inner.ty, Type::Ref { mutable: true, .. }) {
+                        self.error(
+                            "E0910",
+                            operand.span,
+                            "cannot borrow through a shared reference as mutable",
+                        );
+                    }
+                    current = inner;
+                }
+                HirExprKind::Local(local) => {
+                    // Through a dereference the reference's mutability is what
+                    // matters, not the binding's.
+                    if !saw_deref && !ctx.local(*local).mutable {
+                        let binding = ctx.local(*local);
+                        let name = binding.name.clone();
+                        let location = self.location(self.module, binding.span);
+                        self.error_with_note(
+                            "E0910",
+                            operand.span,
+                            format!(
+                                "cannot borrow `{name}` as mutable: the binding is not declared `mut`"
+                            ),
+                            format!("the binding at {location} is immutable"),
+                        );
+                    }
+                    break;
+                }
+                _ => break,
+            }
         }
     }
 
@@ -2048,16 +2129,6 @@ impl FnCtx {
 
     fn pop_scope(&mut self) {
         self.scopes.pop();
-    }
-}
-
-fn place_root_local(ctx: &FnCtx, expr: &ast::Expr) -> Option<LocalId> {
-    match &expr.kind {
-        ExprKind::Path(path) if path.segments.len() == 1 && path.generic_args.is_empty() => {
-            ctx.lookup(&path.segments[0].name)
-        }
-        ExprKind::Field { base, .. } => place_root_local(ctx, base),
-        _ => None,
     }
 }
 

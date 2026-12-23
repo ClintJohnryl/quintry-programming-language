@@ -528,6 +528,25 @@ impl Lowerer<'_> {
                         expr.span,
                     );
                 }
+                UnaryOp::Deref => {
+                    let ty = self.lower_type(&expr.ty);
+                    let place = match self.lower_place_expr(builder, operand) {
+                        Some(mut place) => {
+                            place.projection.push(Projection::Deref);
+                            place
+                        }
+                        None => {
+                            // Dereferencing a non-place reference value.
+                            let local = self.lower_expr(builder, operand);
+                            Place {
+                                local,
+                                projection: vec![Projection::Deref],
+                            }
+                        }
+                    };
+                    let operand = place_operand(&self.adts, &place, &ty);
+                    builder.assign(Place::local(dest), Rvalue::Use(operand), expr.span);
+                }
             },
             HirExprKind::Binary { op, lhs, rhs } => {
                 let lhs = self.lower_expr(builder, lhs);
@@ -719,6 +738,14 @@ impl Lowerer<'_> {
                 place.projection.push(Projection::Field(*index));
                 Some(place)
             }
+            HirExprKind::Unary {
+                op: UnaryOp::Deref,
+                operand,
+            } => {
+                let mut place = self.lower_place_expr(builder, operand)?;
+                place.projection.push(Projection::Deref);
+                Some(place)
+            }
             _ => None,
         }
     }
@@ -743,6 +770,9 @@ impl Lowerer<'_> {
             match item {
                 crate::hir::HirProjection::Field(index) => {
                     projection.push(Projection::Field(*index));
+                }
+                crate::hir::HirProjection::Deref { .. } => {
+                    projection.push(Projection::Deref);
                 }
             }
         }

@@ -340,8 +340,7 @@ impl Interpreter<'_> {
                 .map_err(|kind| RuntimeError::new(kind, Some(function), Some(statement.span)));
         }
         let value = self.eval_rvalue(function, rvalue, statement.span)?;
-        let frame = self.stack.last_mut().expect("frame exists");
-        write_place(frame, place, value)
+        self.write_place(place, value)
             .map_err(|kind| RuntimeError::new(kind, Some(function), Some(statement.span)))
     }
 
@@ -360,16 +359,15 @@ impl Interpreter<'_> {
                     self.trace.push(format!("[return] {value}"));
                 }
                 let frame = self.stack.pop().expect("frame exists");
-                match self.stack.last_mut() {
-                    Some(parent) => {
-                        if let Some(dest) = &frame.return_dest {
-                            write_place(parent, dest, value).map_err(|kind| {
-                                RuntimeError::new(kind, Some(function), Some(terminator.span))
-                            })?;
-                        }
-                        Ok(None)
+                if self.stack.is_empty() {
+                    Ok(Some(value))
+                } else {
+                    if let Some(dest) = &frame.return_dest {
+                        self.write_place(dest, value).map_err(|kind| {
+                            RuntimeError::new(kind, Some(function), Some(terminator.span))
+                        })?;
                     }
-                    None => Ok(Some(value)),
+                    Ok(None)
                 }
             }
             TerminatorKind::Goto(target) => {
@@ -563,6 +561,97 @@ impl Interpreter<'_> {
         Ok(value.clone())
     }
 
+    /// Resolves a MIR place to a concrete storage location, following
+    /// dereferences across stack frames. Returns the frame index, local and
+    /// remaining field/downcast projections.
+    fn resolve_location(
+        &self,
+        place: &Place,
+    ) -> Result<(usize, LocalId, Vec<Projection>), RuntimeErrorKind> {
+        let mut frame_index = self.stack.len() - 1;
+        let mut local = place.local;
+        let mut projections = place.projection.clone();
+        let mut steps = 0usize;
+        loop {
+            steps += 1;
+            if steps > 1000 {
+                return Err(RuntimeErrorKind::InvalidInstruction(
+                    "dereference chain is too long".to_string(),
+                ));
+            }
+            let Some(deref_index) = projections
+                .iter()
+                .position(|projection| matches!(projection, Projection::Deref))
+            else {
+                return Ok((frame_index, local, projections));
+            };
+            let value = self.read_location(frame_index, local, &projections[..deref_index])?;
+            let Value::Ref { target, .. } = value else {
+                return Err(RuntimeErrorKind::InvalidInstruction(
+                    "dereference of a non-reference value".to_string(),
+                ));
+            };
+            let Some(target_frame) = self.stack.iter().position(|frame| frame.id == target.frame)
+            else {
+                return Err(RuntimeErrorKind::InvalidInstruction(
+                    "reference to storage that no longer exists".to_string(),
+                ));
+            };
+            let mut next = target.projection.clone();
+            next.extend_from_slice(&projections[deref_index + 1..]);
+            frame_index = target_frame;
+            local = target.local;
+            projections = next;
+        }
+    }
+
+    fn read_location(
+        &self,
+        frame_index: usize,
+        local: LocalId,
+        projections: &[Projection],
+    ) -> Result<Value, RuntimeErrorKind> {
+        let Some(slot) = self.stack[frame_index]
+            .locals
+            .get(local.0 as usize)
+            .and_then(|slot| slot.as_ref())
+        else {
+            return Err(RuntimeErrorKind::UninitializedLocal);
+        };
+        let mut value = slot;
+        for projection in projections {
+            value = project(value, projection)?;
+        }
+        Ok(value.clone())
+    }
+
+    fn read_place(&self, place: &Place) -> Result<Value, RuntimeErrorKind> {
+        let (frame_index, local, projections) = self.resolve_location(place)?;
+        self.read_location(frame_index, local, &projections)
+    }
+
+    fn write_place(&mut self, place: &Place, value: Value) -> Result<(), RuntimeErrorKind> {
+        let (frame_index, local, projections) = self.resolve_location(place)?;
+        let Some(slot) = self.stack[frame_index].locals.get_mut(local.0 as usize) else {
+            return Err(RuntimeErrorKind::InvalidInstruction(format!(
+                "unknown local _{}",
+                local.0
+            )));
+        };
+        if projections.is_empty() {
+            *slot = Some(value);
+            return Ok(());
+        }
+        let Some(mut current) = slot.as_mut() else {
+            return Err(RuntimeErrorKind::UninitializedLocal);
+        };
+        for projection in &projections {
+            current = project_mut(current, projection)?;
+        }
+        *current = value;
+        Ok(())
+    }
+
     fn eval_operand(
         &mut self,
         function: &MirFn,
@@ -570,11 +659,9 @@ impl Interpreter<'_> {
         span: Span,
     ) -> Result<Value, RuntimeError> {
         match operand {
-            Operand::Copy(place) | Operand::Move(place) => {
-                let frame = self.stack.last().expect("frame exists");
-                read_place(frame, place)
-                    .map_err(|kind| RuntimeError::new(kind, Some(function), Some(span)))
-            }
+            Operand::Copy(place) | Operand::Move(place) => self
+                .read_place(place)
+                .map_err(|kind| RuntimeError::new(kind, Some(function), Some(span))),
             Operand::Const(value) => Ok(const_value(value)),
         }
     }
@@ -625,8 +712,8 @@ impl Interpreter<'_> {
             }
             Rvalue::Call { .. } => unreachable!("calls are handled in execute_statement"),
             Rvalue::Discriminant(place) => {
-                let frame = self.stack.last().expect("frame exists");
-                let value = read_place(frame, place)
+                let value = self
+                    .read_place(place)
                     .map_err(|kind| RuntimeError::new(kind, Some(function), Some(span)))?;
                 match value {
                     Value::Enum { variant, .. } => Ok(Value::Int(i64::from(variant))),
@@ -664,43 +751,6 @@ fn const_value(value: &ConstValue) -> Value {
     }
 }
 
-fn read_place(frame: &Frame, place: &Place) -> Result<Value, RuntimeErrorKind> {
-    let Some(local) = frame.locals.get(place.local.0 as usize) else {
-        return Err(RuntimeErrorKind::InvalidInstruction(format!(
-            "unknown local _{}",
-            place.local.0
-        )));
-    };
-    let Some(mut value) = local.as_ref() else {
-        return Err(RuntimeErrorKind::UninitializedLocal);
-    };
-    for projection in &place.projection {
-        value = project(value, projection)?;
-    }
-    Ok(value.clone())
-}
-
-fn write_place(frame: &mut Frame, place: &Place, value: Value) -> Result<(), RuntimeErrorKind> {
-    let Some(local) = frame.locals.get_mut(place.local.0 as usize) else {
-        return Err(RuntimeErrorKind::InvalidInstruction(format!(
-            "unknown local _{}",
-            place.local.0
-        )));
-    };
-    if place.projection.is_empty() {
-        *local = Some(value);
-        return Ok(());
-    }
-    let Some(mut slot) = local.as_mut() else {
-        return Err(RuntimeErrorKind::UninitializedLocal);
-    };
-    for projection in &place.projection {
-        slot = project_mut(slot, projection)?;
-    }
-    *slot = value;
-    Ok(())
-}
-
 fn project<'v>(value: &'v Value, projection: &Projection) -> Result<&'v Value, RuntimeErrorKind> {
     match (value, projection) {
         (Value::Tuple(fields), Projection::Field(index))
@@ -727,6 +777,9 @@ fn project<'v>(value: &'v Value, projection: &Projection) -> Result<&'v Value, R
         (other, Projection::Downcast(index)) => Err(RuntimeErrorKind::InvalidInstruction(format!(
             "cannot downcast `{other}` to variant {index}"
         ))),
+        (_, Projection::Deref) => Err(RuntimeErrorKind::InvalidInstruction(
+            "unresolved dereference projection".to_string(),
+        )),
     }
 }
 
@@ -765,6 +818,9 @@ fn project_mut<'v>(
                 Some(message) => Err(RuntimeErrorKind::InvalidInstruction(message)),
             }
         }
+        Projection::Deref => Err(RuntimeErrorKind::InvalidInstruction(
+            "unresolved dereference projection".to_string(),
+        )),
     }
 }
 
@@ -1128,6 +1184,67 @@ mod tests {
     #[test]
     fn match_as_statement() {
         assert_eq!(int("fn main() -> Int { match 1 { _ => 2, }; 5 }"), 5);
+    }
+
+    // -- dereferencing ---------------------------------------------------------
+
+    #[test]
+    fn dereference_reads() {
+        assert_eq!(
+            int("fn main() -> Int { let value = 10; let r = &value; *r }"),
+            10
+        );
+        assert_eq!(
+            int("fn main() -> Int { let mut value = 10; let r = &mut value; *r }"),
+            10
+        );
+        assert_eq!(
+            int("fn main() -> Int { let value = 1; let r = &value; let rr = &r; **rr }"),
+            1
+        );
+    }
+
+    #[test]
+    fn dereference_writes() {
+        assert_eq!(
+            int("fn main() -> Int { let mut value = 10; let r = &mut value; *r = 20; value }"),
+            20
+        );
+        assert_eq!(
+            int(
+                "fn main() -> Int { let mut value = 1; let r = &mut value; *r = 5; *r = 7; value }"
+            ),
+            7
+        );
+    }
+
+    #[test]
+    fn dereference_aggregate_fields() {
+        assert_eq!(
+            int("struct P { x: Int } fn main() -> Int { let p = P { x: 7 }; let r = &p; (*r).x }"),
+            7
+        );
+        assert_eq!(
+            int("struct Inner { v: Int } struct Outer { inner: Inner } \
+                 fn main() -> Int { \
+                     let o = Outer { inner: Inner { v: 3 } }; \
+                     let r = &o.inner.v; \
+                     *r }"),
+            3
+        );
+    }
+
+    #[test]
+    fn reborrow_writes_through_child() {
+        assert_eq!(
+            int("fn main() -> Int { \
+                     let mut x = 1; \
+                     let a = &mut x; \
+                     let b = &mut *a; \
+                     *b = 5; \
+                     *a }"),
+            5
+        );
     }
 
     // -- reference storage model (internal primitive) -------------------------

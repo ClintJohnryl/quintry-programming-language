@@ -829,7 +829,7 @@ impl<'src> Parser<'src> {
                 } else {
                     UnaryOp::Not
                 };
-                let operand = self.parse_postfix();
+                let operand = self.parse_deref_chain();
                 Expr {
                     span: token.span.join(operand.span),
                     kind: ExprKind::Unary {
@@ -841,7 +841,7 @@ impl<'src> Parser<'src> {
             Amp => {
                 let amp = self.bump().span;
                 let mutable = self.eat(Mut).is_some();
-                let operand = self.parse_postfix();
+                let operand = self.parse_deref_chain();
                 Expr {
                     span: amp.join(operand.span),
                     kind: ExprKind::Unary {
@@ -854,8 +854,29 @@ impl<'src> Parser<'src> {
                     },
                 }
             }
-            _ => self.parse_postfix(),
+            _ => self.parse_deref_chain(),
         }
+    }
+
+    /// `{ "*" } postfix_expr`: dereference chains bind tighter than the other
+    /// prefix operators.
+    fn parse_deref_chain(&mut self) -> Expr {
+        let mut stars = Vec::new();
+        while self.at(Star) {
+            stars.push(self.bump().span);
+        }
+        let mut expr = self.parse_postfix();
+        for star in stars.into_iter().rev() {
+            let span = star.join(expr.span);
+            expr = Expr {
+                kind: ExprKind::Unary {
+                    op: UnaryOp::Deref,
+                    operand: Box::new(expr),
+                },
+                span,
+            };
+        }
+        expr
     }
 
     fn parse_postfix(&mut self) -> Expr {

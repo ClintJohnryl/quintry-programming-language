@@ -439,6 +439,10 @@ pub struct HirPlace {
 #[derive(Clone, Copy, Debug)]
 pub enum HirProjection {
     Field(u32),
+    /// Dereference; `mutable` records whether the reference was `&mut`.
+    Deref {
+        mutable: bool,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -805,6 +809,9 @@ fn write_block(p: &mut Printer, block: &HirBlock, depth: usize) {
                         HirProjection::Field(index) => {
                             p.field_raw("field", index);
                         }
+                        HirProjection::Deref { mutable } => {
+                            p.field_raw("deref-mut", mutable);
+                        }
                     }
                 }
                 p.close();
@@ -1015,6 +1022,7 @@ fn unary_op_str(op: crate::ast::UnaryOp) -> &'static str {
         Not => "!",
         Ref => "&",
         RefMut => "&mut",
+        Deref => "*",
     }
 }
 

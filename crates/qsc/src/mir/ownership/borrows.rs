@@ -86,6 +86,17 @@ pub enum BorrowKind {
     Mutable,
 }
 
+/// Where a loan - or an access reached through a reference - may point.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum LoanTargets {
+    /// Concrete places.
+    Places(Vec<Place>),
+    /// Caller-provided memory (reference parameters).
+    External,
+    /// Cannot be determined; conflicts conservatively.
+    Unknown,
+}
+
 /// A borrow of a place, from creation to expiry.
 #[derive(Clone, Debug)]
 pub struct Loan {
@@ -94,6 +105,10 @@ pub struct Loan {
     pub kind: BorrowKind,
     /// Span of the borrowing statement.
     pub origin: Span,
+    /// Loans held by the reference this loan was reborrowed from.
+    pub parents: Vec<LoanId>,
+    /// Resolved target set (see [`LoanTargets`]).
+    pub targets: LoanTargets,
 }
 
 /// Runs borrow checking over every function of the program.
@@ -132,8 +147,9 @@ fn analyze_function(
     function: &MirFn,
     summaries: &[FnSummary],
 ) -> Vec<OwnershipError> {
-    let (loans, loan_at) = discover_loans(function);
+    let (mut loans, loan_at) = discover_loans(function);
     let reference_in = reference_flow(program, function, &loan_at, summaries);
+    resolve_loan_targets(function, &mut loans, &loan_at, &reference_in, summaries);
     let (_, live_out) = liveness(function);
 
     let mut errors = Vec::new();
@@ -145,8 +161,17 @@ fn analyze_function(
         let mut state = start.clone();
         for (statement_index, statement) in block.statements.iter().enumerate() {
             let active = active_loans(&live_before[statement_index], &state);
-            check_statement_accesses(program, function, &loans, statement, &active, &mut errors);
+            check_statement_accesses(
+                program,
+                function,
+                &loans,
+                statement,
+                &active,
+                &state,
+                &mut errors,
+            );
             transfer_statement(
+                function,
                 block_index,
                 statement_index,
                 statement,
@@ -232,6 +257,7 @@ fn summarize_function(
         let mut state = state.clone();
         for (statement_index, statement) in block.statements.iter().enumerate() {
             transfer_statement(
+                function,
                 block_index,
                 statement_index,
                 statement,
@@ -325,12 +351,226 @@ fn discover_loans(function: &MirFn) -> (Vec<Loan>, HashMap<(usize, usize), LoanI
                         BorrowKind::Shared
                     },
                     origin: statement.span,
+                    parents: Vec::new(),
+                    targets: LoanTargets::Unknown,
                 });
                 loan_at.insert((block_index, statement_index), id);
             }
         }
     }
     (loans, loan_at)
+}
+
+// ---------------------------------------------------------------------------
+// Reborrow targets and parent links
+// ---------------------------------------------------------------------------
+
+/// Fills in parent links and resolved target sets of every loan.
+///
+/// A loan created by borrowing a dereferenced place (`&*r`, `&mut *r`) is a
+/// *reborrow*: its parents are the loans held by `r`, and its target set is the
+/// parents' targets spliced with the projections after the dereference.
+fn resolve_loan_targets(
+    function: &MirFn,
+    loans: &mut [Loan],
+    loan_at: &HashMap<(usize, usize), LoanId>,
+    reference_in: &[Option<RefMap>],
+    summaries: &[FnSummary],
+) {
+    // Parent links come from the reference sources at each loan's statement.
+    for (block_index, block) in function.blocks.iter().enumerate() {
+        let Some(start) = &reference_in[block_index] else {
+            continue;
+        };
+        let mut state = start.clone();
+        for (statement_index, statement) in block.statements.iter().enumerate() {
+            if let Some(loan_id) = loan_at.get(&(block_index, statement_index)).copied() {
+                let StatementKind::Assign(_, Rvalue::Ref { place, .. }) = &statement.kind else {
+                    unreachable!("loan_at is built from Ref statements")
+                };
+                if place
+                    .projection
+                    .iter()
+                    .any(|projection| matches!(projection, Projection::Deref))
+                {
+                    let sources: Vec<LoanId> = state
+                        .get(&place.local)
+                        .map(|sources| {
+                            sources
+                                .iter()
+                                .filter_map(|source| match source {
+                                    LoanSource::Loan(id) => Some(*id),
+                                    LoanSource::Param(_) => None,
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    loans[loan_id.0 as usize].parents = sources;
+                }
+            }
+            transfer_statement(
+                function,
+                block_index,
+                statement_index,
+                statement,
+                &mut state,
+                loan_at,
+                summaries,
+            );
+        }
+    }
+
+    // Target sets: plain loans are immediate; reborrows resolve once their
+    // parents are known (a few rounds at most, since each resolves once).
+    for loan in loans.iter_mut() {
+        if !has_deref(&loan.place) {
+            loan.targets = LoanTargets::Places(vec![loan.place.clone()]);
+        }
+    }
+    let mut changed = true;
+    let mut rounds = 0;
+    while changed && rounds <= loans.len() {
+        changed = false;
+        rounds += 1;
+        for index in 0..loans.len() {
+            if !has_deref(&loans[index].place) || loans[index].parents.is_empty() {
+                continue;
+            }
+            let parents = loans[index].parents.clone();
+            if parents
+                .iter()
+                .any(|parent| loans[parent.0 as usize].targets == LoanTargets::Unknown)
+            {
+                continue;
+            }
+            let place = loans[index].place.clone();
+            let targets = splice_targets(loans, &parents, &place);
+            if loans[index].targets != targets {
+                loans[index].targets = targets;
+                changed = true;
+            }
+        }
+    }
+}
+
+fn has_deref(place: &Place) -> bool {
+    place
+        .projection
+        .iter()
+        .any(|projection| matches!(projection, Projection::Deref))
+}
+
+/// Effective targets of the loan(s) held by a dereferenced place, with the
+/// projections after the dereference appended.
+fn splice_targets(loans: &[Loan], parents: &[LoanId], place: &Place) -> LoanTargets {
+    let Some(deref_index) = place
+        .projection
+        .iter()
+        .position(|projection| matches!(projection, Projection::Deref))
+    else {
+        return LoanTargets::Places(vec![place.clone()]);
+    };
+    let rest = &place.projection[deref_index + 1..];
+    if rest
+        .iter()
+        .any(|projection| matches!(projection, Projection::Deref))
+    {
+        return LoanTargets::Unknown;
+    }
+    let mut places: Vec<Place> = Vec::new();
+    let mut external = false;
+    for parent in parents {
+        match &loans[parent.0 as usize].targets {
+            LoanTargets::Places(parent_places) => {
+                for parent_place in parent_places {
+                    let mut spliced = parent_place.clone();
+                    spliced.projection.extend_from_slice(rest);
+                    if !places.contains(&spliced) {
+                        places.push(spliced);
+                    }
+                }
+            }
+            LoanTargets::External => external = true,
+            LoanTargets::Unknown => return LoanTargets::Unknown,
+        }
+    }
+    if external && !places.is_empty() {
+        LoanTargets::Unknown
+    } else if external {
+        LoanTargets::External
+    } else if places.is_empty() {
+        LoanTargets::Unknown
+    } else {
+        LoanTargets::Places(places)
+    }
+}
+
+/// Loans in the transitive `parents` chain of `sources`, including them.
+fn ancestors(loans: &[Loan], sources: &[LoanId]) -> BTreeSet<LoanId> {
+    let mut result = BTreeSet::new();
+    let mut stack: Vec<LoanId> = sources.to_vec();
+    while let Some(id) = stack.pop() {
+        if !result.insert(id) {
+            continue;
+        }
+        stack.extend(loans[id.0 as usize].parents.iter().copied());
+    }
+    result
+}
+
+/// Targets and suspended ancestors for an access to `place`, given which
+/// loans references hold at that point.
+fn access_targets(
+    place: &Place,
+    state: &RefMap,
+    loans: &[Loan],
+) -> (LoanTargets, BTreeSet<LoanId>) {
+    let derefs: Vec<usize> = place
+        .projection
+        .iter()
+        .enumerate()
+        .filter_map(|(index, projection)| matches!(projection, Projection::Deref).then_some(index))
+        .collect();
+    if derefs.is_empty() {
+        return (LoanTargets::Places(vec![place.clone()]), BTreeSet::new());
+    }
+    if derefs.len() > 1 {
+        return (LoanTargets::Unknown, BTreeSet::new());
+    }
+    let sources = state.get(&place.local).cloned().unwrap_or_default();
+    let mut parent_ids: Vec<LoanId> = Vec::new();
+    let mut has_param = false;
+    for source in &sources {
+        match source {
+            LoanSource::Loan(id) => parent_ids.push(*id),
+            LoanSource::Param(_) => has_param = true,
+        }
+    }
+    let skip = ancestors(loans, &parent_ids);
+    let targets = if parent_ids.is_empty() {
+        if has_param {
+            LoanTargets::External
+        } else {
+            LoanTargets::Unknown
+        }
+    } else if has_param {
+        LoanTargets::Unknown
+    } else {
+        splice_targets(loans, &parent_ids, place)
+    };
+    (targets, skip)
+}
+
+fn targets_conflict(access: &LoanTargets, loan: &LoanTargets) -> bool {
+    match (access, loan) {
+        (LoanTargets::Places(access), LoanTargets::Places(loan)) => access
+            .iter()
+            .any(|left| loan.iter().any(|right| overlaps(left, right))),
+        // Two references into caller memory may alias.
+        (LoanTargets::External, LoanTargets::External) => true,
+        (LoanTargets::Unknown, _) | (_, LoanTargets::Unknown) => true,
+        _ => false,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -365,6 +605,7 @@ fn reference_flow(
             .enumerate()
         {
             transfer_statement(
+                function,
                 block.0 as usize,
                 statement_index,
                 statement,
@@ -413,6 +654,7 @@ fn initial_refs(program: &MirProgram, function: &MirFn) -> RefMap {
 }
 
 fn transfer_statement(
+    function: &MirFn,
     block_index: usize,
     statement_index: usize,
     statement: &Statement,
@@ -421,7 +663,7 @@ fn transfer_statement(
     summaries: &[FnSummary],
 ) {
     let StatementKind::Assign(place, rvalue) = &statement.kind;
-    let incoming = rvalue_refs(
+    let mut incoming = rvalue_refs(
         rvalue,
         state,
         loan_at,
@@ -429,6 +671,12 @@ fn transfer_statement(
         statement_index,
         summaries,
     );
+    // A local that cannot hold a reference cannot carry loans: for example
+    // `*r` of `&Int` yields an `Int`, not the reference itself.
+    let destination_ty = &function.locals[place.local.0 as usize].ty;
+    if !may_hold_reference(destination_ty) {
+        incoming.clear();
+    }
     if place.projection.is_empty() {
         state.insert(place.local, incoming);
     } else {
@@ -478,6 +726,20 @@ fn rvalue_refs(
             }
         }
         Rvalue::Binary(..) | Rvalue::Unary(..) | Rvalue::Discriminant(_) => BTreeSet::new(),
+    }
+}
+
+/// Whether a value of this type can contain a reference. Aggregates are
+/// conservatively assumed to (the exact field walk would need the ADT table).
+fn may_hold_reference(ty: &MirType) -> bool {
+    match ty {
+        MirType::Ref { .. } | MirType::Tuple(_) | MirType::Adt(_) | MirType::Fn { .. } => true,
+        MirType::Int
+        | MirType::Bool
+        | MirType::Text
+        | MirType::Unit
+        | MirType::Never
+        | MirType::Error => false,
     }
 }
 
@@ -624,6 +886,7 @@ fn check_statement_accesses(
     loans: &[Loan],
     statement: &Statement,
     active: &BTreeSet<LoanId>,
+    state: &RefMap,
     errors: &mut Vec<OwnershipError>,
 ) {
     let StatementKind::Assign(place, rvalue) = &statement.kind;
@@ -639,115 +902,103 @@ fn check_statement_accesses(
         } else {
             BorrowKind::Shared
         };
-        check_borrow(
-            program, function, loans, borrowed, kind, span, active, errors,
-        );
+        let (targets, skip) = access_targets(borrowed, state, loans);
+        // Creating a loan is allowed while its own reborrow parents (and the
+        // loan itself, across loop iterations) are live.
+        let creating = loans
+            .iter()
+            .find(|loan| loan.origin == span)
+            .map(|loan| loan.id);
+        let mut conflict: Option<&Loan> = None;
+        let mut code = "E0911";
+        for loan_id in active {
+            if skip.contains(loan_id) || Some(*loan_id) == creating {
+                continue;
+            }
+            let loan = &loans[loan_id.0 as usize];
+            if !targets_conflict(&targets, &loan.targets) {
+                continue;
+            }
+            match (kind, loan.kind) {
+                (BorrowKind::Shared, BorrowKind::Shared) => continue,
+                (BorrowKind::Mutable, BorrowKind::Mutable) => {
+                    code = "E0912";
+                    conflict = Some(loan);
+                    break;
+                }
+                _ => {
+                    code = "E0911";
+                    conflict = Some(loan);
+                    break;
+                }
+            }
+        }
+        if let Some(loan) = conflict {
+            let place = program.place_text(borrowed);
+            let message = match (kind, loan.kind) {
+                (BorrowKind::Mutable, BorrowKind::Mutable) => {
+                    format!("cannot borrow `{place}` as mutable more than once")
+                }
+                (BorrowKind::Mutable, BorrowKind::Shared) => format!(
+                    "cannot borrow `{place}` as mutable because it is also borrowed as shared"
+                ),
+                (BorrowKind::Shared, BorrowKind::Mutable) => {
+                    format!("cannot borrow `{place}` as shared because it is mutably borrowed")
+                }
+                (BorrowKind::Shared, BorrowKind::Shared) => {
+                    unreachable!("shared/shared is allowed")
+                }
+            };
+            errors.push(error(function, code, message, span, loan));
+        }
     }
 
     for operand in operands(rvalue) {
-        if let Operand::Move(source) = operand
-            && let Some(loan) = first_overlap(source, active, loans)
-        {
-            errors.push(error(
-                function,
-                "E0913",
-                format!(
-                    "cannot move out of `{}` because it is borrowed",
-                    program.place_text(source)
-                ),
-                span,
-                loan,
-            ));
-        }
-    }
-
-    check_write(program, function, loans, place, span, active, errors);
-}
-
-#[allow(clippy::too_many_arguments)]
-fn check_borrow(
-    program: &MirProgram,
-    function: &MirFn,
-    loans: &[Loan],
-    borrowed: &Place,
-    kind: BorrowKind,
-    span: Span,
-    active: &BTreeSet<LoanId>,
-    errors: &mut Vec<OwnershipError>,
-) {
-    let mut conflict: Option<&Loan> = None;
-    let mut code = "E0911";
-    for loan_id in active {
-        let loan = &loans[loan_id.0 as usize];
-        if !overlaps(borrowed, &loan.place) {
-            continue;
-        }
-        match (kind, loan.kind) {
-            (BorrowKind::Shared, BorrowKind::Shared) => continue,
-            (BorrowKind::Mutable, BorrowKind::Mutable) => {
-                code = "E0912";
-                conflict = Some(loan);
-                break;
-            }
-            _ => {
-                code = "E0911";
-                conflict = Some(loan);
-                break;
+        if let Operand::Move(source) = operand {
+            let (targets, skip) = access_targets(source, state, loans);
+            if let Some(loan) = first_conflict(&targets, active, loans, &skip) {
+                errors.push(error(
+                    function,
+                    "E0913",
+                    format!(
+                        "cannot move out of `{}` because it is borrowed",
+                        program.place_text(source)
+                    ),
+                    span,
+                    loan,
+                ));
             }
         }
     }
-    let Some(loan) = conflict else { return };
-    let place = program.place_text(borrowed);
-    let message = match (kind, loan.kind) {
-        (BorrowKind::Mutable, BorrowKind::Mutable) => {
-            format!("cannot borrow `{place}` as mutable more than once")
-        }
-        (BorrowKind::Mutable, BorrowKind::Shared) => {
-            format!("cannot borrow `{place}` as mutable because it is also borrowed as shared")
-        }
-        (BorrowKind::Shared, BorrowKind::Mutable) => {
-            format!("cannot borrow `{place}` as shared because it is mutably borrowed")
-        }
-        (BorrowKind::Shared, BorrowKind::Shared) => unreachable!("shared/shared is allowed"),
-    };
-    errors.push(error(function, code, message, span, loan));
+
+    let (targets, skip) = access_targets(place, state, loans);
+    if let Some(loan) = first_conflict(&targets, active, loans, &skip) {
+        let place_text = program.place_text(place);
+        let (code, message) = match loan.kind {
+            BorrowKind::Shared => (
+                "E0914",
+                format!("cannot assign to `{place_text}` because it is borrowed as shared"),
+            ),
+            BorrowKind::Mutable => (
+                "E0911",
+                format!("cannot assign to `{place_text}` because it is mutably borrowed"),
+            ),
+        };
+        errors.push(error(function, code, message, span, loan));
+    }
 }
 
-fn check_write(
-    program: &MirProgram,
-    function: &MirFn,
-    loans: &[Loan],
-    place: &Place,
-    span: Span,
-    active: &BTreeSet<LoanId>,
-    errors: &mut Vec<OwnershipError>,
-) {
-    let Some(loan) = first_overlap(place, active, loans) else {
-        return;
-    };
-    let place_text = program.place_text(place);
-    let (code, message) = match loan.kind {
-        BorrowKind::Shared => (
-            "E0914",
-            format!("cannot assign to `{place_text}` because it is borrowed as shared"),
-        ),
-        BorrowKind::Mutable => (
-            "E0911",
-            format!("cannot assign to `{place_text}` because it is mutably borrowed"),
-        ),
-    };
-    errors.push(error(function, code, message, span, loan));
-}
-
-fn first_overlap<'a>(
-    place: &Place,
+fn first_conflict<'a>(
+    targets: &LoanTargets,
     active: &BTreeSet<LoanId>,
     loans: &'a [Loan],
+    skip: &BTreeSet<LoanId>,
 ) -> Option<&'a Loan> {
     active
         .iter()
+        .filter(|id| !skip.contains(id))
         .map(|id| &loans[id.0 as usize])
-        .find(|loan| overlaps(place, &loan.place))
+        .find(|loan| targets_conflict(targets, &loan.targets))
 }
 
 fn error(
@@ -1206,5 +1457,122 @@ mod nll_and_summary_tests {
             )
             .is_empty()
         );
+    }
+}
+
+#[cfg(test)]
+mod deref_and_reborrow_tests {
+    use crate::test_support::{analyze_one, borrow_errors};
+
+    fn has_code(source: &str, code: &str) -> bool {
+        borrow_errors(source).iter().any(|error| error.code == code)
+    }
+
+    fn is_clean(source: &str) -> bool {
+        borrow_errors(source).is_empty()
+    }
+
+    fn sema_has_code(source: &str, code: &str) -> bool {
+        analyze_one(source)
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.diag.code == code)
+    }
+
+    #[test]
+    fn shared_reborrow_is_allowed() {
+        assert!(is_clean(
+            "fn main() -> Int { let x = 1; let a = &x; let b = &*a; *b + *a }"
+        ));
+    }
+
+    #[test]
+    fn shared_reborrow_from_mutable_is_allowed() {
+        assert!(is_clean(
+            "fn main() -> Int { let mut x = 1; let a = &mut x; let b = &*a; *b }"
+        ));
+    }
+
+    #[test]
+    fn mutable_reborrow_is_allowed() {
+        assert!(is_clean(
+            "fn main() -> Int { let mut x = 1; let a = &mut x; let b = &mut *a; *b = 5; *a }"
+        ));
+    }
+
+    #[test]
+    fn mutable_reborrow_from_shared_is_rejected() {
+        assert!(sema_has_code(
+            "fn main() -> Int { let x = 1; let a = &x; let b = &mut *a; *b }",
+            "E0910"
+        ));
+    }
+
+    #[test]
+    fn parent_access_is_blocked_while_child_is_live() {
+        assert!(has_code(
+            "fn main() -> Int { let mut x = 1; let a = &mut x; let b = &mut *a; *a = 2; b; 0 }",
+            "E0911"
+        ));
+    }
+
+    #[test]
+    fn parent_access_is_restored_after_child_expires() {
+        assert!(is_clean(
+            "fn main() -> Int { let mut x = 1; let a = &mut x; let b = &mut *a; *b = 5; *a = 7; *a }"
+        ));
+    }
+
+    #[test]
+    fn sibling_reborrows_conflict() {
+        assert!(has_code(
+            "fn main() -> Int { \
+                 let mut x = 1; \
+                 let a = &mut x; \
+                 let b = &mut *a; \
+                 let c = &mut *a; \
+                 *b = 1; *c = 2; 0 }",
+            "E0912"
+        ));
+    }
+
+    #[test]
+    fn reborrow_in_loop_is_allowed() {
+        assert!(is_clean(
+            "fn main() -> Int { let mut x = 1; let a = &mut x; while false { let b = &mut *a; *b = 1; }; *a }"
+        ));
+    }
+
+    #[test]
+    fn child_keeps_the_target_borrowed() {
+        assert!(has_code(
+            "fn main() -> Int { let mut x = 1; let a = &x; let b = &*a; x = 2; b; 0 }",
+            "E0914"
+        ));
+    }
+
+    #[test]
+    fn nested_reborrow_is_allowed() {
+        assert!(is_clean(
+            "fn main() -> Int { \
+                 let mut x = 1; \
+                 let a = &mut x; \
+                 let b = &mut *a; \
+                 let c = &mut *b; \
+                 *c = 5; *b }"
+        ));
+    }
+
+    #[test]
+    fn write_through_shared_reference_is_rejected() {
+        assert!(sema_has_code(
+            "fn main() -> Int { let value = 1; let r = &value; *r = 2; value }",
+            "E0917"
+        ));
+    }
+
+    #[test]
+    fn deref_of_non_reference_is_rejected() {
+        assert!(sema_has_code("fn main() -> Int { let x = 1; *x }", "E0307"));
     }
 }

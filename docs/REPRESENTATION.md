@@ -33,8 +33,9 @@ error (a string runtime needs a memory-management design first).
   projection), resolved with bounds and variant checks. Stale targets are
   controlled runtime errors, never memory errors.
 - **Validity:** the borrow checker guarantees that target storage outlives the
-  reference. There is no dereference syntax yet, so reference identity is not
-  observable from source; the runtime primitives are covered by tests.
+  reference. Since M8.5 the language has `*place` dereference and `&*r` /
+  `&mut *r` reborrows; the interpreter resolves them through the checked
+  locator, and the native backend loads the pointer and applies field offsets.
 - **Destruction:** references own nothing, so no drop glue is required.
 
 ## 2. Structs and tuples

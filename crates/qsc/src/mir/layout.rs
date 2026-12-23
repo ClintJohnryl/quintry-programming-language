@@ -270,6 +270,13 @@ pub fn project_type(
                 }
                 variant = Some(*index);
             }
+            Projection::Deref => {
+                let MirType::Ref { inner, .. } = &ty else {
+                    return Err(LayoutError::new("dereference requires a reference"));
+                };
+                ty = (**inner).clone();
+                variant = None;
+            }
             Projection::Field(index) => match &ty {
                 MirType::Tuple(elems) => {
                     let field = elems.get(*index as usize).cloned().ok_or_else(|| {

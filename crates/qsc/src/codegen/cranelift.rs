@@ -1033,10 +1033,17 @@ impl Translation<'_, '_, '_> {
     /// Address and pointee type of a place that lives in memory.
     fn place_address(&mut self, place: &Place, span: Span) -> Option<(Value, MirType)> {
         let base_ty = self.function.locals.get(place.local.0 as usize)?.ty.clone();
-        let mut address = match self.storage(place.local) {
-            LocalStorage::Slot(slot) => self.builder.ins().stack_addr(self.pointer, slot, 0),
-            LocalStorage::Pointer(var) => self.builder.use_var(var),
-            _ => {
+        // A scalar local may live in a register; that value is only usable by
+        // a leading `Deref`.
+        let mut register_value: Option<Value> = None;
+        let mut address: Option<Value> = match self.storage(place.local) {
+            LocalStorage::Slot(slot) => Some(self.builder.ins().stack_addr(self.pointer, slot, 0)),
+            LocalStorage::Pointer(var) => Some(self.builder.use_var(var)),
+            LocalStorage::Scalar(var) => {
+                register_value = Some(self.builder.use_var(var));
+                None
+            }
+            LocalStorage::None => {
                 self.error(span, "cannot take the address of this local");
                 return None;
             }
@@ -1045,15 +1052,47 @@ impl Translation<'_, '_, '_> {
         let mut variant: Option<u32> = None;
         for projection in &place.projection {
             match projection {
+                Projection::Deref => {
+                    let pointer = match address.take() {
+                        Some(address) => {
+                            self.builder
+                                .ins()
+                                .load(self.pointer, MemFlagsData::new(), address, 0)
+                        }
+                        None => match register_value.take() {
+                            Some(value) => value,
+                            None => {
+                                self.error(span, "cannot dereference this place");
+                                return None;
+                            }
+                        },
+                    };
+                    let MirType::Ref { inner, .. } = &ty else {
+                        let rendered = self.program.type_text(&ty);
+                        self.error(span, format!("cannot dereference `{rendered}`"));
+                        return None;
+                    };
+                    ty = (**inner).clone();
+                    address = Some(pointer);
+                    variant = None;
+                }
                 Projection::Downcast(index) => {
+                    let Some(current) = address else {
+                        self.error(span, "downcast requires an addressable value");
+                        return None;
+                    };
                     if !matches!(ty, MirType::Adt(_)) {
                         self.error(span, "downcast requires an enum");
                         return None;
                     }
-                    self.check_downcast(address, *index, span);
+                    self.check_downcast(current, *index, span);
                     variant = Some(*index);
                 }
                 Projection::Field(index) => {
+                    let Some(current) = address else {
+                        self.error(span, "field access on a value that is not in memory");
+                        return None;
+                    };
                     let computed: Result<(u64, MirType), String> = match &ty {
                         MirType::Tuple(elems) => match elems.get(*index as usize) {
                             Some(field) => layout::fields_offset(self.program, elems, *index)
@@ -1101,10 +1140,12 @@ impl Translation<'_, '_, '_> {
                     };
                     match computed {
                         Ok((offset, field_ty)) => {
-                            if offset != 0 {
+                            address = Some(if offset != 0 {
                                 let offset = self.builder.ins().iconst(types::I64, offset as i64);
-                                address = self.builder.ins().iadd(address, offset);
-                            }
+                                self.builder.ins().iadd(current, offset)
+                            } else {
+                                current
+                            });
                             ty = field_ty;
                             variant = None;
                         }
@@ -1116,7 +1157,13 @@ impl Translation<'_, '_, '_> {
                 }
             }
         }
-        Some((address, ty))
+        match address {
+            Some(address) => Some((address, ty)),
+            None => {
+                self.error(span, "cannot take the address of this local");
+                None
+            }
+        }
     }
 
     /// Defensive discriminant check: a downcast only reads the payload if
@@ -2016,6 +2063,20 @@ mod tests {
              fn main() -> Int { let value = 1; hold(&value) }",
         );
         assert_agree("fn main() -> Int { let value = 1; let r = &value; let s = r; s; 10 }");
+    }
+
+    #[test]
+    fn dereference_agrees() {
+        assert_agree("fn main() -> Int { let value = 10; let r = &value; *r }");
+        assert_agree("fn main() -> Int { let mut value = 10; let r = &mut value; *r }");
+        assert_agree("fn main() -> Int { let mut value = 10; let r = &mut value; *r = 20; value }");
+        assert_agree("fn main() -> Int { let value = 1; let r = &value; let rr = &r; **rr }");
+        assert_agree(
+            "struct P { x: Int } fn main() -> Int { let p = P { x: 7 }; let r = &p; (*r).x }",
+        );
+        assert_agree(
+            "fn main() -> Int { let mut x = 1; let a = &mut x; let b = &mut *a; *b = 5; *a }",
+        );
     }
 
     #[test]
