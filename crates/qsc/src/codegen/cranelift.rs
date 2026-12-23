@@ -1238,6 +1238,27 @@ mod tests {
     }
 
     #[test]
+    fn generic_functions_agree() {
+        assert_agree(
+            "fn identity<T>(x: T) -> T { x } \
+             fn main() -> Int { identity(42) }",
+        );
+        assert_agree(
+            "fn identity<T>(x: T) -> T { x } \
+             fn main() -> Bool { identity(true) }",
+        );
+        assert_agree(
+            "fn first<T, U>(a: T, b: U) -> T { a } \
+             fn main() -> Int { first(1, true) }",
+        );
+        assert_agree(
+            "fn count_down<T>(x: T, n: Int) -> Int { \
+                 if n == 0 { 0 } else { count_down(x, n - 1) + 1 } } \
+             fn main() -> Int { count_down(true, 5) }",
+        );
+    }
+
+    #[test]
     fn text_is_rejected() {
         let output = compile_source("fn main() -> Text { \"hi\" }");
         match output.result {

@@ -605,7 +605,8 @@ impl Resolver<'_> {
         ids
     }
 
-    fn new_def(&mut self,
+    fn new_def(
+        &mut self,
         module: ModuleId,
         name: &str,
         kind: DefKind,

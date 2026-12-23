@@ -31,8 +31,8 @@ pub fn analyze_one(source: &str) -> SemaOutput {
     analyze_files(&[("main.q", source)])
 }
 
-/// Analyzes and lowers a single-file program, asserting that both stages are
-/// clean.
+/// Analyzes, monomorphizes and lowers a single-file program, asserting that
+/// every stage is clean.
 pub fn compile_to_mir(source: &str) -> MirProgram {
     let out = analyze_one(source);
     assert!(
@@ -40,7 +40,13 @@ pub fn compile_to_mir(source: &str) -> MirProgram {
         "compile errors: {:?}",
         out.diagnostics
     );
-    let lowered = lower(&out.hir);
+    let mono = crate::sema::mono::monomorphize(&out.hir, crate::sema::mono::MonoLimits::default());
+    assert!(
+        mono.diagnostics.is_empty(),
+        "monomorphization errors: {:?}",
+        mono.diagnostics
+    );
+    let lowered = lower(&mono.program);
     assert!(
         lowered.diagnostics.is_empty(),
         "lowering errors: {:?}",

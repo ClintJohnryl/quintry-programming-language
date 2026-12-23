@@ -204,3 +204,31 @@ Block comments, char literals, floats, hex/binary/octal integers, raw and
 multi-line strings, `\u{...}` escapes, arrays/slices, closures, traits,
 `pub`, attributes, `loop`, `for`, `unsafe`, macros, and the final
 theorem/proof surface syntax.
+
+## 8. Generics
+
+Added in M6.3/M6.4.
+
+Syntax:
+
+- Declarations: `fn identity<T>(...)`, `struct Pair<T, U> { ... }`,
+  `enum Option<T> { ... }`, `type Pair<A, B> = ...`.
+- Type application: `Option<Int>`, `Pair<Int, Bool>`, nested:
+  `Option<Pair<Int, Bool>>`.
+- Expression paths may carry turbofish arguments: `identity::<Bool>(true)`.
+  Section 3's `path` is extended with an optional `::<...>` suffix.
+
+Semantics:
+
+- Type parameters are scoped to their declaration and are rigid inside
+  function bodies: no operation may assume anything about them (for example,
+  `x + 1` where `x: T` is an error).
+- There are no trait bounds, const generics, or higher-kinded types.
+- Generic arguments are validated for arity (`E0702`).
+- Call and construction sites infer type arguments from argument and field
+  types; a parameter that cannot be determined is an error (`E0705`).
+  Explicit turbofish arguments take precedence.
+- Generic arguments are not allowed in patterns or `use` declarations
+  (`E0703`).
+- Generic code is monomorphized before MIR lowering; there is no runtime
+  generic dispatch.

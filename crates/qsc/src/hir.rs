@@ -60,7 +60,7 @@ impl std::hash::Hash for ParamRef {
 // Types
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum Type {
     Int,
     Bool,
@@ -151,9 +151,7 @@ impl Type {
         match self {
             Type::Param(_) => true,
             Type::Tuple(elems) => elems.iter().any(Type::has_params),
-            Type::Fn { params, ret } => {
-                params.iter().any(Type::has_params) || ret.has_params()
-            }
+            Type::Fn { params, ret } => params.iter().any(Type::has_params) || ret.has_params(),
             Type::Ref { inner, .. } => inner.has_params(),
             Type::Adt { args, .. } => args.iter().any(Type::has_params),
             _ => false,
@@ -260,6 +258,8 @@ pub struct DefInfo {
     pub kind: DefKind,
     pub span: Span,
     pub module: ModuleId,
+    /// Generic parameters of the declaration (for variants: its enum's).
+    pub generic_params: Vec<ParamId>,
 }
 
 #[derive(Clone, Debug)]
@@ -856,7 +856,11 @@ fn write_expr(p: &mut Printer, expr: &HirExpr, depth: usize) {
             write_expr(p, base, depth + 1);
             p.close();
         }
-        Call { callee, args, type_args } => {
+        Call {
+            callee,
+            args,
+            type_args,
+        } => {
             p.open(depth, "call", Some(expr.span));
             p.field_type("type", &expr.ty);
             if !type_args.is_empty() {

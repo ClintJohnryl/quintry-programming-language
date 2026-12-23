@@ -24,6 +24,7 @@ use qsc::mir::interp::{InterpreterConfig, RuntimeError, Value, interpret};
 use qsc::mir::lower::lower;
 use qsc::mir::validate::{ValidatedProgram, validate};
 use qsc::parser::parse;
+use qsc::sema::mono::{MonoLimits, monomorphize};
 use qsc::sema::{SemaDiagnostic, SemaOutput, SourceProvider, analyze};
 
 const USAGE: &str = "usage: quintry <lex|parse|check|hir|mir|codegen|run> <file>
@@ -268,7 +269,8 @@ fn analyze_file(path: &str, show_hir: bool) -> ExitCode {
 fn mir_file(path: &str) -> ExitCode {
     let mut provider = FsProvider;
     let output = analyze(Path::new(path), &mut provider);
-    let lowered = lower(&output.hir);
+    let mono = monomorphize(&output.hir, MonoLimits::default());
+    let lowered = lower(&mono.program);
 
     let mut rendered = lowered.program.text();
     rendered.push('\n');
@@ -278,6 +280,7 @@ fn mir_file(path: &str) -> ExitCode {
 
     let mut failed =
         report_sema_diagnostics(&output.sources, &output.hir.modules, &output.diagnostics);
+    failed |= report_sema_diagnostics(&output.sources, &output.hir.modules, &mono.diagnostics);
     failed |= report_sema_diagnostics(&output.sources, &output.hir.modules, &lowered.diagnostics);
     if !failed && let Err(errors) = validate(&lowered.program) {
         for error in errors {
@@ -301,10 +304,12 @@ fn with_validated_mir(
 ) -> ExitCode {
     let mut provider = FsProvider;
     let output = analyze(Path::new(path), &mut provider);
-    let lowered = lower(&output.hir);
+    let mono = monomorphize(&output.hir, MonoLimits::default());
+    let lowered = lower(&mono.program);
 
     let mut failed =
         report_sema_diagnostics(&output.sources, &output.hir.modules, &output.diagnostics);
+    failed |= report_sema_diagnostics(&output.sources, &output.hir.modules, &mono.diagnostics);
     failed |= report_sema_diagnostics(&output.sources, &output.hir.modules, &lowered.diagnostics);
     if failed {
         return ExitCode::FAILURE;

@@ -728,11 +728,9 @@ impl Checker<'_> {
                         let fields = self.struct_fields[def.0 as usize].clone();
                         match fields {
                             Some(fields) => match fields.iter().find(|f| f.name == field.name) {
-                                Some(found) => (
-                                    found.index,
-                                    found.name.clone(),
-                                    found.ty.substitute(&subst),
-                                ),
+                                Some(found) => {
+                                    (found.index, found.name.clone(), found.ty.substitute(&subst))
+                                }
                                 None => {
                                     self.error(
                                         "E0309",
@@ -978,8 +976,11 @@ impl Checker<'_> {
                         .collect();
                     args.resize(generic_params.len(), Type::Error);
                     args.truncate(generic_params.len());
-                    let subst: HashMap<ParamId, Type> =
-                        generic_params.iter().copied().zip(args.iter().cloned()).collect();
+                    let subst: HashMap<ParamId, Type> = generic_params
+                        .iter()
+                        .copied()
+                        .zip(args.iter().cloned())
+                        .collect();
                     ty = ty.substitute(&subst);
                 }
                 self.expr(HirExprKind::Item { def, args }, ty, span)
@@ -1446,11 +1447,17 @@ impl Checker<'_> {
                 vec![Type::Error; generic_params.len()]
             }
         };
-        let subst: HashMap<ParamId, Type> =
-            generic_params.iter().copied().zip(enum_args.iter().cloned()).collect();
+        let subst: HashMap<ParamId, Type> = generic_params
+            .iter()
+            .copied()
+            .zip(enum_args.iter().cloned())
+            .collect();
 
         let payload: Vec<Type> = match &self.def_types[variant.0 as usize] {
-            Type::Fn { params, .. } => params.iter().map(|param| param.substitute(&subst)).collect(),
+            Type::Fn { params, .. } => params
+                .iter()
+                .map(|param| param.substitute(&subst))
+                .collect(),
             _ => Vec::new(),
         };
         let variant_name = self.resolution.def(variant).name.clone();
@@ -1615,7 +1622,11 @@ impl Checker<'_> {
         let mut type_params: Vec<ParamId> = Vec::new();
         let mut subst: HashMap<ParamId, Type> = HashMap::new();
         let mut item_callee = false;
-        if let HirExprKind::Item { def, args: explicit } = &callee.kind {
+        if let HirExprKind::Item {
+            def,
+            args: explicit,
+        } = &callee.kind
+        {
             item_callee = true;
             type_params = self.resolution.def(*def).generic_params.clone();
             for (param, arg) in type_params.iter().zip(explicit.iter()) {
@@ -1813,6 +1824,7 @@ impl Checker<'_> {
                 kind: def.kind,
                 span: def.span,
                 module: def.module,
+                generic_params: def.generic_params.clone(),
             })
             .collect();
         let modules = self

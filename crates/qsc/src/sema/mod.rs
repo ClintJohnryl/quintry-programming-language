@@ -16,6 +16,7 @@
 
 pub mod exhaustiveness;
 pub mod infer;
+pub mod mono;
 pub mod resolve;
 pub mod typeck;
 

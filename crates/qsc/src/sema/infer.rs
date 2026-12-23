@@ -187,10 +187,13 @@ mod tests {
     #[test]
     fn collect_params_is_structural() {
         let ty = Type::fn_type(
-            vec![param(0), Type::Adt {
-                def: DefId(2),
-                args: vec![param(1), param(0)],
-            }],
+            vec![
+                param(0),
+                Type::Adt {
+                    def: DefId(2),
+                    args: vec![param(1), param(0)],
+                },
+            ],
             param(2),
         );
         let mut params = Vec::new();
