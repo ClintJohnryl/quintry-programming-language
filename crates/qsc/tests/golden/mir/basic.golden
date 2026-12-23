@@ -1,0 +1,39 @@
+== mir ==
+fn 0 main() -> Int {
+    let _0: Int;
+    let _1: Int; // x
+    let _2: Int;
+    let _3: Int;
+    let _4: Int;
+    let _5: Int;
+    let _6: Bool;
+    let _7: Int;
+    let _8: Int;
+
+    block 0 {
+        _2 = const 1;
+        _4 = const 2;
+        _5 = const 3;
+        _3 = move _4 * move _5;
+        _1 = move _2 + move _3;
+        _7 = copy _1;
+        _8 = const 5;
+        _6 = move _7 > move _8;
+        branch move _6 -> [block 1, block 2];
+    }
+
+    block 1 {
+        _0 = copy _1;
+        goto -> block 3;
+    }
+
+    block 2 {
+        _0 = const 0;
+        goto -> block 3;
+    }
+
+    block 3 {
+        return move _0;
+    }
+}
+== diagnostics ==

@@ -30,6 +30,9 @@ cargo run -- lex path/to/file.q     # token stream
 cargo run -- parse path/to/file.q   # AST + diagnostics
 cargo run -- check path/to/file.q   # semantic analysis
 cargo run -- hir path/to/file.q     # typed HIR (development)
+cargo run -- mir path/to/file.q     # lowered MIR
+cargo run -- run path/to/file.q     # validate + execute
+cargo run -- run --trace path/to/file.q
 ```
 
 ## Development environment

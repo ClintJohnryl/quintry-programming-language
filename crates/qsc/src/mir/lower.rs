@@ -1,0 +1,821 @@
+//! HIR → MIR lowering.
+//!
+//! Lowering is deliberately total on the HIR produced by semantic analysis:
+//! constructs whose runtime representation is not defined yet (references,
+//! first-class variant constructors, ...) are rejected with an explicit
+//! `E0410` diagnostic instead of being lowered to something meaningless.
+//!
+//! Contracts (`requires`/`ensures`) are statically type-checked but are not
+//! lowered into MIR in M4: runtime contract enforcement belongs to a later
+//! milestone.
+
+use std::collections::HashMap;
+
+use crate::ast::{BinaryOp, UnaryOp};
+use crate::diag::Span;
+use crate::hir::LocalId as HirLocalIdAlias;
+use crate::hir::{
+    DefKind, HirBlock, HirConst, HirExpr, HirExprKind, HirFn, HirItem, HirProgram, HirStmt,
+};
+use crate::sema::SemaDiagnostic;
+
+use super::{
+    AdtId, AdtInfo, AdtKind, AggregateKind, BasicBlock, BinOp, BlockId, ConstValue, FnId,
+    LocalDecl, LocalId, MirFn, MirProgram, MirType, Operand, Place, Projection, Rvalue, Statement,
+    StatementKind, Terminator, TerminatorKind, UnOp, VariantInfo,
+};
+
+pub struct LowerOutput {
+    pub program: MirProgram,
+    pub diagnostics: Vec<SemaDiagnostic>,
+}
+
+pub fn lower(hir: &HirProgram) -> LowerOutput {
+    let mut lowerer = Lowerer {
+        hir,
+        adts: Vec::new(),
+        adt_map: HashMap::new(),
+        variant_map: HashMap::new(),
+        fn_map: HashMap::new(),
+        functions: Vec::new(),
+        diagnostics: Vec::new(),
+        module: crate::hir::ModuleId(0),
+        entry: None,
+    };
+    lowerer.run();
+    LowerOutput {
+        program: MirProgram {
+            functions: lowerer.functions,
+            adts: lowerer.adts,
+            entry: lowerer.entry,
+        },
+        diagnostics: lowerer.diagnostics,
+    }
+}
+
+struct Lowerer<'a> {
+    hir: &'a HirProgram,
+    adts: Vec<AdtInfo>,
+    /// HIR nominal type → MIR ADT.
+    adt_map: HashMap<crate::hir::DefId, AdtId>,
+    /// HIR enum variant → (ADT, variant index).
+    variant_map: HashMap<crate::hir::DefId, (AdtId, u32)>,
+    /// HIR function/const → MIR function.
+    fn_map: HashMap<crate::hir::DefId, FnId>,
+    functions: Vec<MirFn>,
+    diagnostics: Vec<SemaDiagnostic>,
+    module: crate::hir::ModuleId,
+    entry: Option<FnId>,
+}
+
+impl Lowerer<'_> {
+    fn error(&mut self, code: &'static str, span: Span, message: impl Into<String>) {
+        self.diagnostics.push(SemaDiagnostic {
+            module: self.module,
+            diag: crate::diag::Diag::error(code, span, message),
+        });
+    }
+
+    fn unsupported(&mut self, span: Span, message: impl Into<String>) {
+        self.error("E0410", span, message);
+    }
+
+    fn file(&self) -> String {
+        self.hir.modules[self.module.0 as usize].path.clone()
+    }
+
+    fn run(&mut self) {
+        let hir = self.hir;
+
+        // Phase 1: assign stable ids for nominal types and functions.
+        for (module_index, module) in hir.modules.iter().enumerate() {
+            self.module = crate::hir::ModuleId(module_index as u32);
+            for item in &module.items {
+                match item {
+                    HirItem::Struct(decl) => {
+                        let id = AdtId(self.adts.len() as u32);
+                        self.adt_map.insert(decl.def, id);
+                        self.adts.push(AdtInfo {
+                            name: decl.name.clone(),
+                            kind: AdtKind::Struct,
+                            fields: Vec::new(),
+                            variants: Vec::new(),
+                        });
+                    }
+                    HirItem::Enum(decl) => {
+                        let id = AdtId(self.adts.len() as u32);
+                        self.adt_map.insert(decl.def, id);
+                        for (index, variant) in decl.variants.iter().enumerate() {
+                            self.variant_map.insert(variant.def, (id, index as u32));
+                        }
+                        self.adts.push(AdtInfo {
+                            name: decl.name.clone(),
+                            kind: AdtKind::Enum,
+                            fields: Vec::new(),
+                            variants: Vec::new(),
+                        });
+                    }
+                    HirItem::Fn(decl) => {
+                        let id = FnId(self.fn_map.len() as u32);
+                        self.fn_map.insert(decl.def, id);
+                        if module_index == 0 && decl.name == "main" {
+                            self.entry = Some(id);
+                        }
+                    }
+                    HirItem::Const(decl) => {
+                        let id = FnId(self.fn_map.len() as u32);
+                        self.fn_map.insert(decl.def, id);
+                    }
+                    HirItem::TypeAlias(_) | HirItem::Theorem(_) => {}
+                }
+            }
+        }
+
+        // Phase 2: fill nominal type metadata now that every id exists.
+        for module in &hir.modules {
+            for item in &module.items {
+                match item {
+                    HirItem::Struct(decl) => {
+                        let id = self.adt_map[&decl.def];
+                        let fields = decl
+                            .fields
+                            .iter()
+                            .map(|field| self.lower_type(&field.ty))
+                            .collect();
+                        self.adts[id.0 as usize].fields = fields;
+                    }
+                    HirItem::Enum(decl) => {
+                        let id = self.adt_map[&decl.def];
+                        let variants = decl
+                            .variants
+                            .iter()
+                            .map(|variant| VariantInfo {
+                                name: variant.name.clone(),
+                                fields: variant
+                                    .fields
+                                    .iter()
+                                    .map(|ty| self.lower_type(ty))
+                                    .collect(),
+                            })
+                            .collect();
+                        self.adts[id.0 as usize].variants = variants;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Phase 3: lower bodies, in the same order ids were assigned.
+        for (module_index, module) in hir.modules.iter().enumerate() {
+            self.module = crate::hir::ModuleId(module_index as u32);
+            for item in &module.items {
+                match item {
+                    HirItem::Fn(decl) => {
+                        let id = self.fn_map[&decl.def];
+                        let lowered = self.lower_fn(id, decl);
+                        self.functions.push(lowered);
+                    }
+                    HirItem::Const(decl) => {
+                        let id = self.fn_map[&decl.def];
+                        let lowered = self.lower_const_fn(id, decl);
+                        self.functions.push(lowered);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn lower_type(&self, ty: &crate::hir::Type) -> MirType {
+        use crate::hir::Type;
+        match ty {
+            Type::Int => MirType::Int,
+            Type::Bool => MirType::Bool,
+            Type::Unit => MirType::Unit,
+            Type::Never => MirType::Never,
+            Type::Text => MirType::Text,
+            Type::Tuple(elems) => {
+                MirType::Tuple(elems.iter().map(|elem| self.lower_type(elem)).collect())
+            }
+            Type::Fn { params, ret } => MirType::Fn {
+                params: params.iter().map(|param| self.lower_type(param)).collect(),
+                ret: Box::new(self.lower_type(ret)),
+            },
+            Type::Ref { mutable, inner } => MirType::Ref {
+                mutable: *mutable,
+                inner: Box::new(self.lower_type(inner)),
+            },
+            Type::Adt(def) => match self.adt_map.get(def) {
+                Some(adt) => MirType::Adt(*adt),
+                None => MirType::Error,
+            },
+            Type::Error => MirType::Error,
+        }
+    }
+
+    // -- functions ----------------------------------------------------------
+
+    fn lower_fn(&mut self, _id: FnId, decl: &HirFn) -> MirFn {
+        let ret_ty = self.lower_type(&decl.ret);
+        let file = self.file();
+        let mut builder = FnBuilder::new();
+        // Local 0 is the return place.
+        let return_local = builder.push_local("", ret_ty.clone(), false, decl.span);
+        for param in &decl.params {
+            let ty = self.lower_type(&param.ty);
+            let local = builder.push_local(&param.name, ty, false, param.span);
+            builder.params.push(local);
+            builder.local_map.insert(param.local, local);
+        }
+        self.lower_block_into(&mut builder, &decl.body, return_local);
+        self.finish_fn(&mut builder, decl.span);
+        MirFn {
+            name: decl.name.clone(),
+            file,
+            params: builder.params,
+            locals: builder.locals,
+            blocks: builder.blocks,
+            ret_ty,
+            span: decl.span,
+        }
+    }
+
+    fn lower_const_fn(&mut self, _id: FnId, decl: &HirConst) -> MirFn {
+        let ret_ty = self.lower_type(&decl.ty);
+        let file = self.file();
+        let mut builder = FnBuilder::new();
+        let return_local = builder.push_local("", ret_ty.clone(), false, decl.span);
+        self.lower_into(&mut builder, &decl.value, return_local);
+        self.finish_fn(&mut builder, decl.span);
+        MirFn {
+            name: format!("const {}", decl.name),
+            file,
+            params: builder.params,
+            locals: builder.locals,
+            blocks: builder.blocks,
+            ret_ty,
+            span: decl.span,
+        }
+    }
+
+    fn finish_fn(&mut self, builder: &mut FnBuilder, decl_span: Span) {
+        if !builder.current_terminated() {
+            if builder.unreachable {
+                builder.terminate(TerminatorKind::Unreachable, decl_span);
+            } else if builder.locals[0].ty == MirType::Unit {
+                builder.terminate(TerminatorKind::Return(None), decl_span);
+            } else {
+                builder.terminate(
+                    TerminatorKind::Return(Some(Operand::Move(Place::local(LocalId(0))))),
+                    decl_span,
+                );
+            }
+        }
+        builder.fill_unterminated(decl_span);
+    }
+
+    // -- blocks ----------------------------------------------------------------
+
+    fn lower_block_into(&mut self, builder: &mut FnBuilder, block: &HirBlock, dest: LocalId) {
+        for stmt in &block.stmts {
+            if builder.unreachable {
+                break;
+            }
+            match stmt {
+                HirStmt::Let(stmt) => {
+                    let ty = self.lower_type(&stmt.ty);
+                    let local = builder.push_local(&stmt.name, ty, stmt.mutable, stmt.span);
+                    builder.local_map.insert(stmt.local, local);
+                    self.lower_into(builder, &stmt.init, local);
+                }
+                HirStmt::Expr(expr) => {
+                    self.lower_expr(builder, expr);
+                }
+            }
+        }
+        if builder.unreachable {
+            return;
+        }
+        match &block.tail {
+            Some(tail) => self.lower_into(builder, tail, dest),
+            None => {
+                if builder.locals[dest.0 as usize].ty == MirType::Unit {
+                    self.assign_const(builder, dest, ConstValue::Unit, block.span);
+                }
+            }
+        }
+    }
+
+    // -- expressions -------------------------------------------------------------
+
+    fn lower_expr(&mut self, builder: &mut FnBuilder, expr: &HirExpr) -> LocalId {
+        let ty = self.lower_type(&expr.ty);
+        let local = builder.push_local("", ty, false, expr.span);
+        self.lower_into(builder, expr, local);
+        local
+    }
+
+    fn lower_into(&mut self, builder: &mut FnBuilder, expr: &HirExpr, dest: LocalId) {
+        if builder.unreachable {
+            return;
+        }
+        match &expr.kind {
+            HirExprKind::Int(value) => {
+                self.assign_const(builder, dest, ConstValue::Int(*value), expr.span);
+            }
+            HirExprKind::Bool(value) => {
+                self.assign_const(builder, dest, ConstValue::Bool(*value), expr.span);
+            }
+            HirExprKind::Str(value) => {
+                self.assign_const(builder, dest, ConstValue::Text(value.clone()), expr.span);
+            }
+            HirExprKind::Local(local) => {
+                let Some(source) = builder.local_map.get(local).copied() else {
+                    return;
+                };
+                let operand = read_operand(builder, source);
+                builder.assign(Place::local(dest), Rvalue::Use(operand), expr.span);
+            }
+            HirExprKind::Item(def) => self.lower_item_value(builder, *def, dest, expr.span),
+            HirExprKind::Tuple(elems) => {
+                if elems.is_empty() {
+                    self.assign_const(builder, dest, ConstValue::Unit, expr.span);
+                    return;
+                }
+                let operands = self.lower_operands(builder, elems);
+                builder.assign(
+                    Place::local(dest),
+                    Rvalue::Aggregate(AggregateKind::Tuple, operands),
+                    expr.span,
+                );
+            }
+            HirExprKind::Struct { def, fields } => {
+                let Some(adt) = self.adt_map.get(def).copied() else {
+                    return;
+                };
+                let mut sorted: Vec<&crate::hir::HirFieldInit> = fields.iter().collect();
+                sorted.sort_by_key(|field| field.index);
+                let mut operands = Vec::new();
+                for field in sorted {
+                    let local = self.lower_expr(builder, &field.value);
+                    operands.push(Operand::Move(Place::local(local)));
+                }
+                builder.assign(
+                    Place::local(dest),
+                    Rvalue::Aggregate(AggregateKind::Struct { adt }, operands),
+                    expr.span,
+                );
+            }
+            HirExprKind::Field { base, index, .. } => {
+                let base_local = self.lower_expr(builder, base);
+                let place = Place {
+                    local: base_local,
+                    projection: vec![Projection::Field(*index)],
+                };
+                let operand = if is_copy(&self.lower_type(&expr.ty)) {
+                    Operand::Copy(place)
+                } else {
+                    Operand::Move(place)
+                };
+                builder.assign(Place::local(dest), Rvalue::Use(operand), expr.span);
+            }
+            HirExprKind::Call { callee, args } => {
+                // A variant constructor called directly becomes an aggregate.
+                if let HirExprKind::Item(def) = &callee.kind
+                    && let DefKind::Variant(_) = self.hir.defs[def.0 as usize].kind
+                    && let Some((adt, variant)) = self.variant_map.get(def).copied()
+                {
+                    let payload = self.adts[adt.0 as usize].variants[variant as usize]
+                        .fields
+                        .len();
+                    if payload != args.len() {
+                        self.error(
+                            "E0401",
+                            expr.span,
+                            format!(
+                                "variant constructor expects {payload} argument(s), got {}",
+                                args.len()
+                            ),
+                        );
+                    }
+                    let operands = self.lower_operands(builder, args);
+                    builder.assign(
+                        Place::local(dest),
+                        Rvalue::Aggregate(AggregateKind::Enum { adt, variant }, operands),
+                        expr.span,
+                    );
+                    return;
+                }
+                let callee_local = self.lower_expr(builder, callee);
+                let args = self.lower_operands(builder, args);
+                builder.assign(
+                    Place::local(dest),
+                    Rvalue::Call {
+                        callee: Operand::Move(Place::local(callee_local)),
+                        args,
+                    },
+                    expr.span,
+                );
+            }
+            HirExprKind::Block(block) => self.lower_block_into(builder, block, dest),
+            HirExprKind::If {
+                cond,
+                then_block,
+                else_branch,
+            } => self.lower_if(
+                builder,
+                dest,
+                cond,
+                then_block,
+                else_branch.as_deref(),
+                expr.span,
+            ),
+            HirExprKind::While { cond, body } => {
+                self.lower_while(builder, dest, cond, body, expr.span)
+            }
+            HirExprKind::Return(value) => {
+                let operand = match value {
+                    Some(value) => {
+                        let local = self.lower_expr(builder, value);
+                        Some(Operand::Move(Place::local(local)))
+                    }
+                    None => None,
+                };
+                builder.terminate(TerminatorKind::Return(operand), expr.span);
+                builder.start_dead_block();
+            }
+            HirExprKind::Break => {
+                match builder.loops.last().copied() {
+                    Some(targets) => {
+                        builder.terminate(TerminatorKind::Goto(targets.break_to), expr.span)
+                    }
+                    // `break` outside a loop was already a type error.
+                    None => builder.terminate(TerminatorKind::Unreachable, expr.span),
+                }
+                builder.start_dead_block();
+            }
+            HirExprKind::Continue => {
+                match builder.loops.last().copied() {
+                    Some(targets) => {
+                        builder.terminate(TerminatorKind::Goto(targets.continue_to), expr.span)
+                    }
+                    None => builder.terminate(TerminatorKind::Unreachable, expr.span),
+                }
+                builder.start_dead_block();
+            }
+            HirExprKind::Unary { op, operand } => match op {
+                UnaryOp::Neg | UnaryOp::Not => {
+                    let operand = self.lower_expr(builder, operand);
+                    builder.assign(
+                        Place::local(dest),
+                        Rvalue::Unary(
+                            if *op == UnaryOp::Neg {
+                                UnOp::Neg
+                            } else {
+                                UnOp::Not
+                            },
+                            Operand::Move(Place::local(operand)),
+                        ),
+                        expr.span,
+                    );
+                }
+                UnaryOp::Ref | UnaryOp::RefMut => {
+                    self.unsupported(
+                        expr.span,
+                        "references are not supported by the interpreter yet (borrow checking is a later milestone)",
+                    );
+                }
+            },
+            HirExprKind::Binary { op, lhs, rhs } => {
+                let lhs = self.lower_expr(builder, lhs);
+                let rhs = self.lower_expr(builder, rhs);
+                builder.assign(
+                    Place::local(dest),
+                    Rvalue::Binary(
+                        bin_op(*op),
+                        Operand::Move(Place::local(lhs)),
+                        Operand::Move(Place::local(rhs)),
+                    ),
+                    expr.span,
+                );
+            }
+            // `match` was already rejected by semantic analysis (E0310).
+            HirExprKind::Error => {}
+        }
+    }
+
+    fn lower_item_value(
+        &mut self,
+        builder: &mut FnBuilder,
+        def: crate::hir::DefId,
+        dest: LocalId,
+        span: Span,
+    ) {
+        let kind = self.hir.defs[def.0 as usize].kind;
+        match kind {
+            DefKind::Fn => {
+                let id = self.fn_map[&def];
+                builder.assign(
+                    Place::local(dest),
+                    Rvalue::Use(Operand::Const(ConstValue::Fn(id))),
+                    span,
+                );
+            }
+            DefKind::Const => {
+                let id = self.fn_map[&def];
+                builder.assign(
+                    Place::local(dest),
+                    Rvalue::Call {
+                        callee: Operand::Const(ConstValue::Fn(id)),
+                        args: Vec::new(),
+                    },
+                    span,
+                );
+            }
+            DefKind::Variant(_) => {
+                let Some((adt, variant)) = self.variant_map.get(&def).copied() else {
+                    return;
+                };
+                let fields = self.adts[adt.0 as usize].variants[variant as usize]
+                    .fields
+                    .len();
+                if fields == 0 {
+                    builder.assign(
+                        Place::local(dest),
+                        Rvalue::Aggregate(AggregateKind::Enum { adt, variant }, Vec::new()),
+                        span,
+                    );
+                } else {
+                    self.unsupported(
+                        span,
+                        "using a variant constructor as a value is not supported yet; call it directly",
+                    );
+                }
+            }
+            DefKind::Struct | DefKind::Enum | DefKind::TypeAlias | DefKind::Theorem => {
+                // Already a type error in semantic analysis; nothing to lower.
+            }
+        }
+    }
+
+    fn lower_operands(&mut self, builder: &mut FnBuilder, exprs: &[HirExpr]) -> Vec<Operand> {
+        exprs
+            .iter()
+            .map(|expr| {
+                let local = self.lower_expr(builder, expr);
+                Operand::Move(Place::local(local))
+            })
+            .collect()
+    }
+
+    fn lower_if(
+        &mut self,
+        builder: &mut FnBuilder,
+        dest: LocalId,
+        cond: &HirExpr,
+        then_block: &HirBlock,
+        else_branch: Option<&HirExpr>,
+        span: Span,
+    ) {
+        let cond_local = self.lower_expr(builder, cond);
+        let then_bb = builder.new_block();
+        let else_bb = builder.new_block();
+        let join_bb = builder.new_block();
+        builder.terminate(
+            TerminatorKind::Branch {
+                cond: Operand::Move(Place::local(cond_local)),
+                then_block: then_bb,
+                else_block: else_bb,
+            },
+            span,
+        );
+
+        builder.switch_to(then_bb);
+        builder.unreachable = false;
+        self.lower_block_into(builder, then_block, dest);
+        let then_unreachable = builder.unreachable;
+        if !builder.unreachable {
+            builder.terminate(TerminatorKind::Goto(join_bb), then_block.span);
+        }
+
+        builder.switch_to(else_bb);
+        builder.unreachable = false;
+        let else_unreachable = match else_branch {
+            Some(branch) => {
+                self.lower_into(builder, branch, dest);
+                builder.unreachable
+            }
+            None => {
+                self.assign_const(builder, dest, ConstValue::Unit, span);
+                false
+            }
+        };
+        if !builder.unreachable {
+            builder.terminate(TerminatorKind::Goto(join_bb), span);
+        }
+
+        builder.switch_to(join_bb);
+        builder.unreachable = then_unreachable && else_unreachable;
+    }
+
+    fn lower_while(
+        &mut self,
+        builder: &mut FnBuilder,
+        dest: LocalId,
+        cond: &HirExpr,
+        body: &HirBlock,
+        span: Span,
+    ) {
+        let head = builder.new_block();
+        let body_bb = builder.new_block();
+        let exit = builder.new_block();
+
+        builder.terminate(TerminatorKind::Goto(head), span);
+        builder.switch_to(head);
+        builder.unreachable = false;
+        let cond_local = self.lower_expr(builder, cond);
+        builder.terminate(
+            TerminatorKind::Branch {
+                cond: Operand::Move(Place::local(cond_local)),
+                then_block: body_bb,
+                else_block: exit,
+            },
+            cond.span,
+        );
+
+        builder.switch_to(body_bb);
+        builder.unreachable = false;
+        builder.loops.push(LoopTargets {
+            break_to: exit,
+            continue_to: head,
+        });
+        let unit = builder.push_local("", MirType::Unit, false, body.span);
+        self.lower_block_into(builder, body, unit);
+        builder.loops.pop();
+        if !builder.unreachable {
+            builder.terminate(TerminatorKind::Goto(head), body.span);
+        }
+
+        builder.switch_to(exit);
+        builder.unreachable = false;
+        if builder.locals[dest.0 as usize].ty == MirType::Unit {
+            self.assign_const(builder, dest, ConstValue::Unit, span);
+        }
+    }
+
+    fn assign_const(&self, builder: &mut FnBuilder, dest: LocalId, value: ConstValue, span: Span) {
+        builder.assign(Place::local(dest), Rvalue::Use(Operand::Const(value)), span);
+    }
+}
+
+/// Reads a local as an operand, using `Copy` for scalar types and `Move`
+/// otherwise. Ownership rules are refined by the borrow-checking milestone.
+fn read_operand(builder: &FnBuilder, local: LocalId) -> Operand {
+    let ty = &builder.locals[local.0 as usize].ty;
+    if is_copy(ty) {
+        Operand::Copy(Place::local(local))
+    } else {
+        Operand::Move(Place::local(local))
+    }
+}
+
+fn is_copy(ty: &MirType) -> bool {
+    matches!(
+        ty,
+        MirType::Int
+            | MirType::Bool
+            | MirType::Unit
+            | MirType::Never
+            | MirType::Ref { .. }
+            | MirType::Fn { .. }
+            | MirType::Error
+    )
+}
+
+fn bin_op(op: BinaryOp) -> BinOp {
+    match op {
+        BinaryOp::Add => BinOp::Add,
+        BinaryOp::Sub => BinOp::Sub,
+        BinaryOp::Mul => BinOp::Mul,
+        BinaryOp::Div => BinOp::Div,
+        BinaryOp::Rem => BinOp::Rem,
+        BinaryOp::Eq => BinOp::Eq,
+        BinaryOp::Ne => BinOp::Ne,
+        BinaryOp::Lt => BinOp::Lt,
+        BinaryOp::Le => BinOp::Le,
+        BinaryOp::Gt => BinOp::Gt,
+        BinaryOp::Ge => BinOp::Ge,
+        BinaryOp::And => BinOp::And,
+        BinaryOp::Or => BinOp::Or,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct LoopTargets {
+    break_to: BlockId,
+    continue_to: BlockId,
+}
+
+struct FnBuilder {
+    locals: Vec<LocalDecl>,
+    blocks: Vec<BasicBlock>,
+    terminated: Vec<bool>,
+    current: BlockId,
+    params: Vec<LocalId>,
+    local_map: HashMap<HirLocalIdAlias, LocalId>,
+    loops: Vec<LoopTargets>,
+    unreachable: bool,
+}
+
+impl FnBuilder {
+    fn new() -> Self {
+        FnBuilder {
+            locals: Vec::new(),
+            blocks: vec![BasicBlock {
+                statements: Vec::new(),
+                terminator: Terminator {
+                    kind: TerminatorKind::Unreachable,
+                    span: Span::default(),
+                },
+                span: Span::default(),
+            }],
+            terminated: vec![false],
+            current: BlockId(0),
+            params: Vec::new(),
+            local_map: HashMap::new(),
+            loops: Vec::new(),
+            unreachable: false,
+        }
+    }
+
+    fn push_local(&mut self, name: &str, ty: MirType, mutable: bool, span: Span) -> LocalId {
+        let id = LocalId(self.locals.len() as u32);
+        self.locals.push(LocalDecl {
+            name: name.to_string(),
+            ty,
+            mutable,
+            span,
+        });
+        id
+    }
+
+    fn new_block(&mut self) -> BlockId {
+        let id = BlockId(self.blocks.len() as u32);
+        self.blocks.push(BasicBlock {
+            statements: Vec::new(),
+            terminator: Terminator {
+                kind: TerminatorKind::Unreachable,
+                span: Span::default(),
+            },
+            span: Span::default(),
+        });
+        self.terminated.push(false);
+        id
+    }
+
+    fn switch_to(&mut self, block: BlockId) {
+        self.current = block;
+    }
+
+    fn current_terminated(&self) -> bool {
+        self.terminated[self.current.0 as usize]
+    }
+
+    /// Starts a fresh block after a divergence; code lowered into it is dead
+    /// but still well-formed MIR.
+    fn start_dead_block(&mut self) {
+        let block = self.new_block();
+        self.switch_to(block);
+        self.unreachable = true;
+    }
+
+    fn terminate(&mut self, kind: TerminatorKind, span: Span) {
+        let index = self.current.0 as usize;
+        debug_assert!(!self.terminated[index], "block terminated twice");
+        self.blocks[index].terminator = Terminator { kind, span };
+        self.terminated[index] = true;
+    }
+
+    fn assign(&mut self, place: Place, rvalue: Rvalue, span: Span) {
+        let index = self.current.0 as usize;
+        debug_assert!(!self.terminated[index], "statement after terminator");
+        self.blocks[index].statements.push(Statement {
+            kind: StatementKind::Assign(place, rvalue),
+            span,
+        });
+    }
+
+    /// Terminates every block that was abandoned (e.g. dead blocks created
+    /// after a `return`) so the CFG is complete.
+    fn fill_unterminated(&mut self, span: Span) {
+        for (index, terminated) in self.terminated.iter_mut().enumerate() {
+            if !*terminated {
+                self.blocks[index].terminator = Terminator {
+                    kind: TerminatorKind::Unreachable,
+                    span,
+                };
+                *terminated = true;
+            }
+        }
+    }
+}

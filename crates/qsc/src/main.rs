@@ -3,10 +3,12 @@
 //! `quintry` - command-line driver for the Quintry compiler.
 //!
 //! Commands:
-//!   quintry lex <file>     print the token stream of a file
-//!   quintry parse <file>   print the AST and diagnostics of a file
-//!   quintry check <file>   run semantic analysis and print diagnostics
-//!   quintry hir <file>     print the typed HIR and diagnostics (development)
+//!   quintry lex <file>            print the token stream of a file
+//!   quintry parse <file>          print the AST and diagnostics of a file
+//!   quintry check <file>          run semantic analysis and print diagnostics
+//!   quintry hir <file>            print the typed HIR and diagnostics (development)
+//!   quintry mir <file>            print the lowered MIR and diagnostics
+//!   quintry run [--trace] <file>  validate, execute and print the result
 
 use std::io::Write;
 use std::path::Path;
@@ -14,11 +16,16 @@ use std::process::ExitCode;
 
 use qsc::ast::sexpr;
 use qsc::diag::{Diag, LineIndex, Severity};
+use qsc::hir::HirModule;
 use qsc::lexer::lex;
+use qsc::mir::interp::{ExecutionResult, InterpreterConfig, RuntimeError, Value, interpret};
+use qsc::mir::lower::lower;
+use qsc::mir::validate::validate;
 use qsc::parser::parse;
-use qsc::sema::{SourceProvider, analyze};
+use qsc::sema::{SemaDiagnostic, SourceProvider, analyze};
 
-const USAGE: &str = "usage: quintry <lex|parse|check|hir> <file>";
+const USAGE: &str =
+    "usage: quintry <lex|parse|check|hir|mir|run> <file>\n       quintry run --trace <file>";
 
 /// Reads module files from the filesystem.
 struct FsProvider;
@@ -36,6 +43,11 @@ fn main() -> ExitCode {
         [cmd, file] if cmd.as_str() == "parse" => parse_file(file),
         [cmd, file] if cmd.as_str() == "check" => analyze_file(file, false),
         [cmd, file] if cmd.as_str() == "hir" => analyze_file(file, true),
+        [cmd, file] if cmd.as_str() == "mir" => mir_file(file),
+        [cmd, file] if cmd.as_str() == "run" => run_file(file, false),
+        [cmd, flag, file] if cmd.as_str() == "run" && flag.as_str() == "--trace" => {
+            run_file(file, true)
+        }
         _ => {
             eprintln!("{USAGE}");
             ExitCode::from(2)
@@ -80,6 +92,34 @@ fn report_diagnostics<'a>(src: &str, diagnostics: impl IntoIterator<Item = &'a D
             index.render_span(src, diag.span)
         );
         for note in &diag.notes {
+            eprintln!("  note: {note}");
+        }
+    }
+    failed
+}
+
+/// Reports module-attributed diagnostics; returns true if any was an error.
+fn report_sema_diagnostics<'a>(
+    sources: &[String],
+    modules: &[HirModule],
+    diagnostics: impl IntoIterator<Item = &'a SemaDiagnostic>,
+) -> bool {
+    let mut failed = false;
+    for diagnostic in diagnostics {
+        failed |= diagnostic.diag.severity == Severity::Error;
+        let module = diagnostic.module.0 as usize;
+        let source = &sources[module];
+        let index = LineIndex::new(source);
+        let file = &modules[module].path;
+        eprintln!(
+            "{}[{}]: {} at {}:{}",
+            diagnostic.diag.severity.as_str(),
+            diagnostic.diag.code,
+            diagnostic.diag.message,
+            file,
+            index.render_span(source, diagnostic.diag.span)
+        );
+        for note in &diagnostic.diag.notes {
             eprintln!("  note: {note}");
         }
     }
@@ -147,24 +187,32 @@ fn analyze_file(path: &str, show_hir: bool) -> ExitCode {
         }
     }
 
-    let mut failed = false;
-    for diagnostic in &output.diagnostics {
-        failed |= diagnostic.diag.severity == Severity::Error;
-        let module = diagnostic.module.0 as usize;
-        let source = &output.sources[module];
-        let index = LineIndex::new(source);
-        let file = &output.hir.modules[module].path;
-        eprintln!(
-            "{}[{}]: {} at {}:{}",
-            diagnostic.diag.severity.as_str(),
-            diagnostic.diag.code,
-            diagnostic.diag.message,
-            file,
-            index.render_span(source, diagnostic.diag.span)
-        );
-        for note in &diagnostic.diag.notes {
-            eprintln!("  note: {note}");
+    if report_sema_diagnostics(&output.sources, &output.hir.modules, &output.diagnostics) {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+fn mir_file(path: &str) -> ExitCode {
+    let mut provider = FsProvider;
+    let output = analyze(Path::new(path), &mut provider);
+    let lowered = lower(&output.hir);
+
+    let mut rendered = lowered.program.text();
+    rendered.push('\n');
+    if let Some(code) = print_stdout(&rendered) {
+        return code;
+    }
+
+    let mut failed =
+        report_sema_diagnostics(&output.sources, &output.hir.modules, &output.diagnostics);
+    failed |= report_sema_diagnostics(&output.sources, &output.hir.modules, &lowered.diagnostics);
+    if !failed && let Err(errors) = validate(&lowered.program) {
+        for error in errors {
+            eprintln!("error[E0402]: MIR validation failed: {error}");
         }
+        failed = true;
     }
 
     if failed {
@@ -172,4 +220,73 @@ fn analyze_file(path: &str, show_hir: bool) -> ExitCode {
     } else {
         ExitCode::SUCCESS
     }
+}
+
+fn run_file(path: &str, trace: bool) -> ExitCode {
+    let mut provider = FsProvider;
+    let output = analyze(Path::new(path), &mut provider);
+    let lowered = lower(&output.hir);
+
+    let mut failed =
+        report_sema_diagnostics(&output.sources, &output.hir.modules, &output.diagnostics);
+    failed |= report_sema_diagnostics(&output.sources, &output.hir.modules, &lowered.diagnostics);
+    if failed {
+        return ExitCode::FAILURE;
+    }
+
+    let validated = match validate(&lowered.program) {
+        Ok(program) => program,
+        Err(errors) => {
+            for error in errors {
+                eprintln!("error[E0402]: MIR validation failed: {error}");
+            }
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let config = InterpreterConfig {
+        trace,
+        ..InterpreterConfig::default()
+    };
+    let result = interpret(validated, config);
+    report_execution(&result, &output.hir.modules, &output.sources)
+}
+
+fn report_execution(
+    result: &ExecutionResult,
+    modules: &[HirModule],
+    sources: &[String],
+) -> ExitCode {
+    for line in &result.trace {
+        eprintln!("{line}");
+    }
+    match &result.value {
+        Ok(value) => {
+            if *value != Value::Unit
+                && let Some(code) = print_stdout(&format!("{value}\n"))
+            {
+                return code;
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("{}", render_runtime_error(error, modules, sources));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn render_runtime_error(error: &RuntimeError, modules: &[HirModule], sources: &[String]) -> String {
+    let mut text = format!("error: {error}");
+    if let (Some(file), Some(span)) = (&error.file, error.span) {
+        match modules.iter().position(|module| &module.path == file) {
+            Some(index) => {
+                let source = &sources[index];
+                let index = LineIndex::new(source);
+                text.push_str(&format!(" at {file}:{}", index.render_span(source, span)));
+            }
+            None => text.push_str(&format!(" at {file}")),
+        }
+    }
+    text
 }

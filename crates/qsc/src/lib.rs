@@ -10,5 +10,9 @@ pub mod ast;
 pub mod diag;
 pub mod hir;
 pub mod lexer;
+pub mod mir;
 pub mod parser;
 pub mod sema;
+
+#[cfg(test)]
+mod test_support;

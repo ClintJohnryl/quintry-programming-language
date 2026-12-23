@@ -1,0 +1,848 @@
+//! The MIR interpreter.
+//!
+//! Executes validated MIR directly - never the AST or HIR. Execution is
+//! deterministic: values are fully evaluated in program order and no host
+//! state (hash iteration, time, randomness) influences results.
+//!
+//! # Arithmetic semantics (M4, provisional)
+//!
+//! - `Int` is a 64-bit two's-complement signed integer.
+//! - Addition, subtraction, multiplication, division, negation and remainder
+//!   **trap** on overflow (`i64::MIN / -1` and `i64::MIN % -1` included).
+//! - Division/remainder by zero traps.
+//! - Trapping is a runtime error, not a panic and not wrapping.
+//!
+//! # Ownership
+//!
+//! The interpreter treats `Copy` and `Move` operands identically (a read).
+//! Move semantics and drops are enforced by the future borrow checker.
+
+use std::fmt;
+
+use crate::diag::Span;
+
+use super::{
+    AggregateKind, BinOp, BlockId, ConstValue, FnId, MirFn, MirProgram, Operand, Place, Projection,
+    Rvalue, StatementKind, Terminator, TerminatorKind, UnOp, validate::ValidatedProgram,
+};
+
+#[derive(Clone, Copy, Debug)]
+pub struct InterpreterConfig {
+    pub max_steps: u64,
+    pub max_call_depth: usize,
+    pub trace: bool,
+}
+
+impl Default for InterpreterConfig {
+    fn default() -> Self {
+        InterpreterConfig {
+            max_steps: 1_000_000,
+            max_call_depth: 256,
+            trace: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RuntimeErrorKind {
+    DivisionByZero,
+    Overflow,
+    InvalidInstruction(String),
+    InvalidCall(String),
+    UninitializedLocal,
+    StackOverflow { limit: usize },
+    StepLimitExceeded { limit: u64 },
+    NoEntryPoint,
+}
+
+#[derive(Clone, Debug)]
+pub struct RuntimeError {
+    pub kind: RuntimeErrorKind,
+    pub file: Option<String>,
+    pub span: Option<Span>,
+}
+
+impl RuntimeError {
+    fn new(kind: RuntimeErrorKind, function: Option<&MirFn>, span: Option<Span>) -> Self {
+        RuntimeError {
+            kind,
+            file: function.map(|function| function.file.clone()),
+            span,
+        }
+    }
+}
+
+impl fmt::Display for RuntimeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.kind {
+            RuntimeErrorKind::DivisionByZero => f.write_str("division by zero"),
+            RuntimeErrorKind::Overflow => f.write_str("integer overflow"),
+            RuntimeErrorKind::InvalidInstruction(message) => {
+                write!(f, "invalid MIR instruction: {message}")
+            }
+            RuntimeErrorKind::InvalidCall(message) => write!(f, "invalid function call: {message}"),
+            RuntimeErrorKind::UninitializedLocal => f.write_str("read of an uninitialized local"),
+            RuntimeErrorKind::StackOverflow { limit } => {
+                write!(f, "call stack limit exceeded ({limit} frames)")
+            }
+            RuntimeErrorKind::StepLimitExceeded { limit } => {
+                write!(f, "instruction limit exceeded ({limit} steps)")
+            }
+            RuntimeErrorKind::NoEntryPoint => f.write_str("the program has no entry point"),
+        }
+    }
+}
+
+/// A runtime value.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Value {
+    Int(i64),
+    Bool(bool),
+    Text(String),
+    Unit,
+    Tuple(Vec<Value>),
+    Struct(Vec<Value>),
+    Enum { variant: u32, fields: Vec<Value> },
+    Fn(FnId),
+}
+
+impl fmt::Display for Value {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Value::Int(value) => write!(f, "{value}"),
+            Value::Bool(value) => write!(f, "{value}"),
+            Value::Text(value) => write!(f, "{value}"),
+            Value::Unit => f.write_str("()"),
+            Value::Tuple(elems) => {
+                f.write_str("(")?;
+                for (index, elem) in elems.iter().enumerate() {
+                    if index > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{elem}")?;
+                }
+                f.write_str(")")
+            }
+            Value::Struct(fields) => {
+                f.write_str("{")?;
+                for (index, field) in fields.iter().enumerate() {
+                    if index > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{field}")?;
+                }
+                f.write_str("}")
+            }
+            Value::Enum { variant, fields } => {
+                write!(f, "#{variant}")?;
+                if !fields.is_empty() {
+                    f.write_str("(")?;
+                    for (index, field) in fields.iter().enumerate() {
+                        if index > 0 {
+                            f.write_str(", ")?;
+                        }
+                        write!(f, "{field}")?;
+                    }
+                    f.write_str(")")?;
+                }
+                Ok(())
+            }
+            Value::Fn(id) => write!(f, "fn{}", id.0),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ExecutionResult {
+    pub value: Result<Value, RuntimeError>,
+    pub steps: u64,
+    pub trace: Vec<String>,
+}
+
+pub fn interpret(program: ValidatedProgram<'_>, config: InterpreterConfig) -> ExecutionResult {
+    let mut interpreter = Interpreter {
+        program: program.program(),
+        config,
+        steps: 0,
+        stack: Vec::new(),
+        trace: Vec::new(),
+    };
+    let value = interpreter.execute();
+    ExecutionResult {
+        value,
+        steps: interpreter.steps,
+        trace: interpreter.trace,
+    }
+}
+
+struct Frame {
+    fn_id: FnId,
+    /// `None` means uninitialized.
+    locals: Vec<Option<Value>>,
+    block: BlockId,
+    statement: usize,
+    /// Place in the *caller* frame receiving this call's result.
+    return_dest: Option<Place>,
+}
+
+struct Interpreter<'a> {
+    program: &'a MirProgram,
+    config: InterpreterConfig,
+    steps: u64,
+    stack: Vec<Frame>,
+    trace: Vec<String>,
+}
+
+impl Interpreter<'_> {
+    fn execute(&mut self) -> Result<Value, RuntimeError> {
+        let Some(entry) = self.program.entry else {
+            return Err(RuntimeError {
+                kind: RuntimeErrorKind::NoEntryPoint,
+                file: None,
+                span: None,
+            });
+        };
+        let entry_fn = &self.program.functions[entry.0 as usize];
+        self.push_frame(entry, Vec::new(), None)
+            .map_err(|kind| RuntimeError::new(kind, Some(entry_fn), Some(entry_fn.span)))?;
+
+        loop {
+            let program = self.program;
+            let frame = self.stack.last().expect("frame pushed above");
+            let fn_id = frame.fn_id;
+            let block_id = frame.block;
+            let statement_index = frame.statement;
+            let function = &program.functions[fn_id.0 as usize];
+            let block = &function.blocks[block_id.0 as usize];
+
+            if statement_index < block.statements.len() {
+                let statement = &block.statements[statement_index];
+                self.stack.last_mut().expect("frame exists").statement += 1;
+                self.steps += 1;
+                if self.steps > self.config.max_steps {
+                    return Err(RuntimeError::new(
+                        RuntimeErrorKind::StepLimitExceeded {
+                            limit: self.config.max_steps,
+                        },
+                        Some(function),
+                        Some(statement.span),
+                    ));
+                }
+                if self.config.trace {
+                    self.trace.push(format!(
+                        "[fn {}][block {}] {}",
+                        function.name,
+                        block_id.0,
+                        program.statement_text(statement)
+                    ));
+                }
+                self.execute_statement(function, statement)?;
+            } else {
+                let terminator = &block.terminator;
+                self.steps += 1;
+                if self.steps > self.config.max_steps {
+                    return Err(RuntimeError::new(
+                        RuntimeErrorKind::StepLimitExceeded {
+                            limit: self.config.max_steps,
+                        },
+                        Some(function),
+                        Some(terminator.span),
+                    ));
+                }
+                if self.config.trace {
+                    self.trace.push(format!(
+                        "[fn {}][block {}] {}",
+                        function.name,
+                        block_id.0,
+                        program.terminator_text(terminator)
+                    ));
+                }
+                if let Some(value) = self.execute_terminator(function, terminator)? {
+                    return Ok(value);
+                }
+            }
+        }
+    }
+
+    fn execute_statement(
+        &mut self,
+        function: &MirFn,
+        statement: &super::Statement,
+    ) -> Result<(), RuntimeError> {
+        let StatementKind::Assign(place, rvalue) = &statement.kind;
+        if let Rvalue::Call { callee, args } = rvalue {
+            let callee_value = self.eval_operand(function, callee, statement.span)?;
+            let fn_id = match callee_value {
+                Value::Fn(id) => id,
+                other => {
+                    return Err(RuntimeError::new(
+                        RuntimeErrorKind::InvalidCall(format!("callee evaluated to `{other}`")),
+                        Some(function),
+                        Some(statement.span),
+                    ));
+                }
+            };
+            let mut values = Vec::with_capacity(args.len());
+            for arg in args {
+                values.push(self.eval_operand(function, arg, statement.span)?);
+            }
+            if self.config.trace {
+                let rendered = values
+                    .iter()
+                    .map(|value| value.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let name = &self.program.functions[fn_id.0 as usize].name;
+                self.trace.push(format!("[call] fn {name}({rendered})"));
+            }
+            return self
+                .push_frame(fn_id, values, Some(place.clone()))
+                .map_err(|kind| RuntimeError::new(kind, Some(function), Some(statement.span)));
+        }
+        let value = self.eval_rvalue(function, rvalue, statement.span)?;
+        let frame = self.stack.last_mut().expect("frame exists");
+        write_place(frame, place, value)
+            .map_err(|kind| RuntimeError::new(kind, Some(function), Some(statement.span)))
+    }
+
+    fn execute_terminator(
+        &mut self,
+        function: &MirFn,
+        terminator: &Terminator,
+    ) -> Result<Option<Value>, RuntimeError> {
+        match &terminator.kind {
+            TerminatorKind::Return(operand) => {
+                let value = match operand {
+                    Some(operand) => self.eval_operand(function, operand, terminator.span)?,
+                    None => Value::Unit,
+                };
+                if self.config.trace {
+                    self.trace.push(format!("[return] {value}"));
+                }
+                let frame = self.stack.pop().expect("frame exists");
+                match self.stack.last_mut() {
+                    Some(parent) => {
+                        if let Some(dest) = &frame.return_dest {
+                            write_place(parent, dest, value).map_err(|kind| {
+                                RuntimeError::new(kind, Some(function), Some(terminator.span))
+                            })?;
+                        }
+                        Ok(None)
+                    }
+                    None => Ok(Some(value)),
+                }
+            }
+            TerminatorKind::Goto(target) => {
+                let frame = self.stack.last_mut().expect("frame exists");
+                frame.block = *target;
+                frame.statement = 0;
+                Ok(None)
+            }
+            TerminatorKind::Branch {
+                cond,
+                then_block,
+                else_block,
+            } => {
+                let value = self.eval_operand(function, cond, terminator.span)?;
+                let decision = match value {
+                    Value::Bool(decision) => decision,
+                    other => {
+                        return Err(RuntimeError::new(
+                            RuntimeErrorKind::InvalidInstruction(format!(
+                                "branch condition is `{other}`, expected `Bool`"
+                            )),
+                            Some(function),
+                            Some(terminator.span),
+                        ));
+                    }
+                };
+                let target = if decision { *then_block } else { *else_block };
+                if self.config.trace {
+                    self.trace.push(format!("[branch] took block {}", target.0));
+                }
+                let frame = self.stack.last_mut().expect("frame exists");
+                frame.block = target;
+                frame.statement = 0;
+                Ok(None)
+            }
+            TerminatorKind::Unreachable => Err(RuntimeError::new(
+                RuntimeErrorKind::InvalidInstruction("reached an `unreachable` block".to_string()),
+                Some(function),
+                Some(terminator.span),
+            )),
+        }
+    }
+
+    fn push_frame(
+        &mut self,
+        fn_id: FnId,
+        args: Vec<Value>,
+        return_dest: Option<Place>,
+    ) -> Result<(), RuntimeErrorKind> {
+        if self.stack.len() >= self.config.max_call_depth {
+            return Err(RuntimeErrorKind::StackOverflow {
+                limit: self.config.max_call_depth,
+            });
+        }
+        let function = &self.program.functions[fn_id.0 as usize];
+        if args.len() != function.params.len() {
+            return Err(RuntimeErrorKind::InvalidCall(format!(
+                "fn {} expects {} argument(s), got {}",
+                function.name,
+                function.params.len(),
+                args.len()
+            )));
+        }
+        let mut locals = vec![None; function.locals.len()];
+        for (param, arg) in function.params.iter().zip(args) {
+            locals[param.0 as usize] = Some(arg);
+        }
+        self.stack.push(Frame {
+            fn_id,
+            locals,
+            block: BlockId(0),
+            statement: 0,
+            return_dest,
+        });
+        Ok(())
+    }
+
+    fn eval_operand(
+        &mut self,
+        function: &MirFn,
+        operand: &Operand,
+        span: Span,
+    ) -> Result<Value, RuntimeError> {
+        match operand {
+            Operand::Copy(place) | Operand::Move(place) => {
+                let frame = self.stack.last().expect("frame exists");
+                read_place(frame, place)
+                    .map_err(|kind| RuntimeError::new(kind, Some(function), Some(span)))
+            }
+            Operand::Const(value) => Ok(const_value(value)),
+        }
+    }
+
+    fn eval_rvalue(
+        &mut self,
+        function: &MirFn,
+        rvalue: &Rvalue,
+        span: Span,
+    ) -> Result<Value, RuntimeError> {
+        match rvalue {
+            Rvalue::Use(operand) => self.eval_operand(function, operand, span),
+            Rvalue::Binary(op, lhs, rhs) => {
+                let left = self.eval_operand(function, lhs, span)?;
+                let right = self.eval_operand(function, rhs, span)?;
+                eval_binary(*op, left, right)
+                    .map_err(|kind| RuntimeError::new(kind, Some(function), Some(span)))
+            }
+            Rvalue::Unary(op, operand) => {
+                let value = self.eval_operand(function, operand, span)?;
+                eval_unary(*op, value)
+                    .map_err(|kind| RuntimeError::new(kind, Some(function), Some(span)))
+            }
+            Rvalue::Aggregate(kind, operands) => {
+                let mut values = Vec::with_capacity(operands.len());
+                for operand in operands {
+                    values.push(self.eval_operand(function, operand, span)?);
+                }
+                Ok(match kind {
+                    AggregateKind::Tuple => Value::Tuple(values),
+                    AggregateKind::Struct { .. } => Value::Struct(values),
+                    AggregateKind::Enum { variant, .. } => Value::Enum {
+                        variant: *variant,
+                        fields: values,
+                    },
+                })
+            }
+            Rvalue::Call { .. } => unreachable!("calls are handled in execute_statement"),
+        }
+    }
+}
+
+fn const_value(value: &ConstValue) -> Value {
+    match value {
+        ConstValue::Int(value) => Value::Int(*value),
+        ConstValue::Bool(value) => Value::Bool(*value),
+        ConstValue::Text(value) => Value::Text(value.clone()),
+        ConstValue::Unit => Value::Unit,
+        ConstValue::Fn(id) => Value::Fn(*id),
+    }
+}
+
+fn read_place(frame: &Frame, place: &Place) -> Result<Value, RuntimeErrorKind> {
+    let Some(local) = frame.locals.get(place.local.0 as usize) else {
+        return Err(RuntimeErrorKind::InvalidInstruction(format!(
+            "unknown local _{}",
+            place.local.0
+        )));
+    };
+    let Some(mut value) = local.as_ref() else {
+        return Err(RuntimeErrorKind::UninitializedLocal);
+    };
+    for projection in &place.projection {
+        value = project(value, projection)?;
+    }
+    Ok(value.clone())
+}
+
+fn write_place(frame: &mut Frame, place: &Place, value: Value) -> Result<(), RuntimeErrorKind> {
+    let Some(local) = frame.locals.get_mut(place.local.0 as usize) else {
+        return Err(RuntimeErrorKind::InvalidInstruction(format!(
+            "unknown local _{}",
+            place.local.0
+        )));
+    };
+    if place.projection.is_empty() {
+        *local = Some(value);
+        return Ok(());
+    }
+    let Some(mut slot) = local.as_mut() else {
+        return Err(RuntimeErrorKind::UninitializedLocal);
+    };
+    for projection in &place.projection {
+        slot = project_mut(slot, projection)?;
+    }
+    *slot = value;
+    Ok(())
+}
+
+fn project<'v>(value: &'v Value, projection: &Projection) -> Result<&'v Value, RuntimeErrorKind> {
+    match (value, projection) {
+        (Value::Tuple(fields), Projection::Field(index))
+        | (Value::Struct(fields), Projection::Field(index)) => {
+            fields.get(*index as usize).ok_or_else(|| {
+                RuntimeErrorKind::InvalidInstruction(format!(
+                    "field index {index} is out of bounds"
+                ))
+            })
+        }
+        (other, Projection::Field(index)) => Err(RuntimeErrorKind::InvalidInstruction(format!(
+            "cannot project field {index} from `{other}`"
+        ))),
+    }
+}
+
+fn project_mut<'v>(
+    value: &'v mut Value,
+    projection: &Projection,
+) -> Result<&'v mut Value, RuntimeErrorKind> {
+    match (value, projection) {
+        (Value::Tuple(fields), Projection::Field(index))
+        | (Value::Struct(fields), Projection::Field(index)) => {
+            fields.get_mut(*index as usize).ok_or_else(|| {
+                RuntimeErrorKind::InvalidInstruction(format!(
+                    "field index {index} is out of bounds"
+                ))
+            })
+        }
+        (other, Projection::Field(index)) => Err(RuntimeErrorKind::InvalidInstruction(format!(
+            "cannot project field {index} from `{other}`"
+        ))),
+    }
+}
+
+fn eval_binary(op: BinOp, left: Value, right: Value) -> Result<Value, RuntimeErrorKind> {
+    use BinOp::*;
+    match (op, left, right) {
+        (Add, Value::Int(a), Value::Int(b)) => a
+            .checked_add(b)
+            .map(Value::Int)
+            .ok_or(RuntimeErrorKind::Overflow),
+        (Sub, Value::Int(a), Value::Int(b)) => a
+            .checked_sub(b)
+            .map(Value::Int)
+            .ok_or(RuntimeErrorKind::Overflow),
+        (Mul, Value::Int(a), Value::Int(b)) => a
+            .checked_mul(b)
+            .map(Value::Int)
+            .ok_or(RuntimeErrorKind::Overflow),
+        (Div, Value::Int(a), Value::Int(b)) => {
+            if b == 0 {
+                Err(RuntimeErrorKind::DivisionByZero)
+            } else {
+                a.checked_div(b)
+                    .map(Value::Int)
+                    .ok_or(RuntimeErrorKind::Overflow)
+            }
+        }
+        (Rem, Value::Int(a), Value::Int(b)) => {
+            if b == 0 {
+                Err(RuntimeErrorKind::DivisionByZero)
+            } else {
+                a.checked_rem(b)
+                    .map(Value::Int)
+                    .ok_or(RuntimeErrorKind::Overflow)
+            }
+        }
+        (Eq, Value::Int(a), Value::Int(b)) => Ok(Value::Bool(a == b)),
+        (Eq, Value::Bool(a), Value::Bool(b)) => Ok(Value::Bool(a == b)),
+        (Ne, Value::Int(a), Value::Int(b)) => Ok(Value::Bool(a != b)),
+        (Ne, Value::Bool(a), Value::Bool(b)) => Ok(Value::Bool(a != b)),
+        (Lt, Value::Int(a), Value::Int(b)) => Ok(Value::Bool(a < b)),
+        (Le, Value::Int(a), Value::Int(b)) => Ok(Value::Bool(a <= b)),
+        (Gt, Value::Int(a), Value::Int(b)) => Ok(Value::Bool(a > b)),
+        (Ge, Value::Int(a), Value::Int(b)) => Ok(Value::Bool(a >= b)),
+        (And, Value::Bool(a), Value::Bool(b)) => Ok(Value::Bool(a && b)),
+        (Or, Value::Bool(a), Value::Bool(b)) => Ok(Value::Bool(a || b)),
+        (op, left, right) => Err(RuntimeErrorKind::InvalidInstruction(format!(
+            "`{}` cannot be applied to `{left}` and `{right}`",
+            op.symbol()
+        ))),
+    }
+}
+
+fn eval_unary(op: UnOp, value: Value) -> Result<Value, RuntimeErrorKind> {
+    match (op, value) {
+        (UnOp::Neg, Value::Int(value)) => value
+            .checked_neg()
+            .map(Value::Int)
+            .ok_or(RuntimeErrorKind::Overflow),
+        (UnOp::Not, Value::Bool(value)) => Ok(Value::Bool(!value)),
+        (op, value) => Err(RuntimeErrorKind::InvalidInstruction(format!(
+            "`{}` cannot be applied to `{value}`",
+            op.symbol()
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mir::validate::validate;
+    use crate::test_support::compile_to_mir;
+
+    fn run_with(src: &str, config: InterpreterConfig) -> ExecutionResult {
+        let program = compile_to_mir(src);
+        let validated = validate(&program).expect("valid MIR");
+        interpret(validated, config)
+    }
+
+    fn run(src: &str) -> Result<Value, RuntimeError> {
+        run_with(src, InterpreterConfig::default()).value
+    }
+
+    fn int(src: &str) -> i64 {
+        match run(src).expect("runtime success") {
+            Value::Int(value) => value,
+            other => panic!("expected Int, got {other}"),
+        }
+    }
+
+    #[test]
+    fn arithmetic() {
+        assert_eq!(int("fn main() -> Int { 2 + 3 * 4 }"), 14);
+        assert_eq!(int("fn main() -> Int { (2 + 3) * 4 }"), 20);
+        assert_eq!(int("fn main() -> Int { 7 / 2 }"), 3);
+        assert_eq!(int("fn main() -> Int { 7 % 2 }"), 1);
+        assert_eq!(int("fn main() -> Int { -5 + 2 }"), -3);
+    }
+
+    #[test]
+    fn boolean_logic() {
+        assert_eq!(
+            run("fn main() -> Bool { true && !false }").unwrap(),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            run("fn main() -> Bool { false || true }").unwrap(),
+            Value::Bool(true)
+        );
+    }
+
+    #[test]
+    fn comparisons() {
+        assert_eq!(
+            run("fn main() -> Bool { 3 < 4 }").unwrap(),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            run("fn main() -> Bool { 3 == 4 }").unwrap(),
+            Value::Bool(false)
+        );
+        assert_eq!(
+            run("fn main() -> Bool { 3 >= 3 }").unwrap(),
+            Value::Bool(true)
+        );
+    }
+
+    #[test]
+    fn function_calls() {
+        assert_eq!(
+            int("fn add(a: Int, b: Int) -> Int { a + b } fn main() -> Int { add(2, 3) }"),
+            5
+        );
+    }
+
+    #[test]
+    fn nested_calls() {
+        assert_eq!(
+            int(
+                "fn f(x: Int) -> Int { x * 2 } fn g(x: Int) -> Int { f(x) + 1 } \
+                 fn main() -> Int { g(5) }"
+            ),
+            11
+        );
+    }
+
+    #[test]
+    fn recursion() {
+        assert_eq!(
+            int(
+                "fn fib(n: Int) -> Int { if n < 2 { n } else { fib(n - 1) + fib(n - 2) } } \
+                 fn main() -> Int { fib(10) }"
+            ),
+            55
+        );
+    }
+
+    #[test]
+    fn early_return() {
+        assert_eq!(
+            int("fn f(x: Int) -> Int { if x > 0 { return 1; }; 2 } \
+                 fn main() -> Int { f(1) + f(-1) }"),
+            3
+        );
+    }
+
+    #[test]
+    fn conditional_branches() {
+        assert_eq!(int("fn main() -> Int { if true { 1 } else { 2 } }"), 1);
+        assert_eq!(int("fn main() -> Int { if false { 1 } else { 2 } }"), 2);
+        assert_eq!(int("fn main() -> Int { if false { 1; }; 3 }"), 3);
+    }
+
+    #[test]
+    fn while_loop_with_break() {
+        // Assignment is not part of the v0.1 grammar, so loops are tested
+        // through control flow rather than accumulators.
+        assert_eq!(
+            int("fn main() -> Int { let mut i = 0; while i < 3 { break; }; 7 }"),
+            7
+        );
+        assert_eq!(int("fn main() -> Int { while false { }; 5 }"), 5);
+    }
+
+    #[test]
+    fn struct_values() {
+        assert_eq!(
+            int("struct P { x: Int, y: Int } \
+                 fn main() -> Int { let p = P { x: 1, y: 2 }; p.x + p.y }"),
+            3
+        );
+    }
+
+    #[test]
+    fn enum_values() {
+        let value = run("enum Color { Red, Rgb(Int, Int, Int) } \
+             fn main() -> Color { Color::Rgb(1, 2, 3) }")
+        .unwrap();
+        match value {
+            Value::Enum { variant, fields } => {
+                assert_eq!(variant, 1);
+                assert_eq!(fields.len(), 3);
+            }
+            other => panic!("expected enum, got {other}"),
+        }
+    }
+
+    #[test]
+    fn const_values() {
+        assert_eq!(int("const A: Int = 5; fn main() -> Int { A + 1 }"), 6);
+    }
+
+    #[test]
+    fn function_values() {
+        assert_eq!(
+            int(
+                "fn add(a: Int, b: Int) -> Int { a + b } fn main() -> Int { let f = add; f(1, 2) }"
+            ),
+            3
+        );
+    }
+
+    #[test]
+    fn unit_function() {
+        assert_eq!(run("fn main() { }").unwrap(), Value::Unit);
+    }
+
+    #[test]
+    fn division_by_zero_is_a_runtime_error() {
+        let error = run("fn main() -> Int { 1 / 0 }").unwrap_err();
+        assert_eq!(error.kind, RuntimeErrorKind::DivisionByZero);
+        assert!(error.span.is_some());
+        assert_eq!(error.file.as_deref(), Some("main.q"));
+    }
+
+    #[test]
+    fn overflow_is_a_runtime_error() {
+        let error = run("fn main() -> Int { 9223372036854775807 + 1 }").unwrap_err();
+        assert_eq!(error.kind, RuntimeErrorKind::Overflow);
+    }
+
+    #[test]
+    fn step_limit_is_enforced() {
+        let result = run_with(
+            "fn main() { while true { } }",
+            InterpreterConfig {
+                max_steps: 100,
+                ..InterpreterConfig::default()
+            },
+        );
+        assert!(matches!(
+            result.value.unwrap_err().kind,
+            RuntimeErrorKind::StepLimitExceeded { limit: 100 }
+        ));
+    }
+
+    #[test]
+    fn call_depth_limit_is_enforced() {
+        let result = run_with(
+            "fn f(n: Int) -> Int { f(n + 1) } fn main() -> Int { f(0) }",
+            InterpreterConfig {
+                max_steps: 100_000,
+                max_call_depth: 16,
+                trace: false,
+            },
+        );
+        assert!(matches!(
+            result.value.unwrap_err().kind,
+            RuntimeErrorKind::StackOverflow { limit: 16 }
+        ));
+    }
+
+    #[test]
+    fn tracing_is_off_by_default() {
+        let result = run_with("fn main() -> Int { 1 + 2 }", InterpreterConfig::default());
+        assert!(result.trace.is_empty());
+    }
+
+    #[test]
+    fn tracing_records_execution() {
+        let result = run_with(
+            "fn main() -> Int { 1 + 2 }",
+            InterpreterConfig {
+                trace: true,
+                ..InterpreterConfig::default()
+            },
+        );
+        assert!(!result.trace.is_empty());
+        assert!(
+            result
+                .trace
+                .iter()
+                .any(|line| line.starts_with("[fn main]"))
+        );
+        assert!(result.trace.iter().any(|line| line.contains("[return] 3")));
+    }
+
+    #[test]
+    fn execution_is_deterministic() {
+        let src = "fn fib(n: Int) -> Int { if n < 2 { n } else { fib(n - 1) + fib(n - 2) } } \
+                   fn main() -> Int { fib(8) }";
+        let first = run(src).unwrap();
+        let second = run(src).unwrap();
+        assert_eq!(first, second);
+    }
+}

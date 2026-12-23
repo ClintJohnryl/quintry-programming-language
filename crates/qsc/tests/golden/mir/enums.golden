@@ -1,0 +1,30 @@
+== mir ==
+adt 0 enum Color {
+    variant 0 Red;
+    variant 1 Rgb(Int, Int, Int);
+}
+
+fn 0 const R() -> Color {
+    let _0: Color;
+
+    block 0 {
+        _0 = Color::0;
+        return move _0;
+    }
+}
+
+fn 1 main() -> Color {
+    let _0: Color;
+    let _1: Int;
+    let _2: Int;
+    let _3: Int;
+
+    block 0 {
+        _1 = const 1;
+        _2 = const 2;
+        _3 = const 3;
+        _0 = Color::1(move _1, move _2, move _3);
+        return move _0;
+    }
+}
+== diagnostics ==

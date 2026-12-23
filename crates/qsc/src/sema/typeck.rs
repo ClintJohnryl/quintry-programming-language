@@ -1253,32 +1253,8 @@ fn op_str(op: BinaryOp) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sema::{SemaOutput, SourceProvider, analyze};
-    use std::path::{Path, PathBuf};
-
-    struct MemoryProvider(HashMap<PathBuf, String>);
-
-    impl SourceProvider for MemoryProvider {
-        fn read(&mut self, path: &Path) -> Result<String, String> {
-            self.0
-                .get(path)
-                .cloned()
-                .ok_or_else(|| format!("no such file: {}", path.display()))
-        }
-    }
-
-    fn analyze_files(files: &[(&str, &str)]) -> SemaOutput {
-        let mut map = HashMap::new();
-        for (path, source) in files {
-            map.insert(PathBuf::from(path), source.to_string());
-        }
-        let mut provider = MemoryProvider(map);
-        analyze(Path::new(files[0].0), &mut provider)
-    }
-
-    fn analyze_one(source: &str) -> SemaOutput {
-        analyze_files(&[("main.q", source)])
-    }
+    use crate::sema::SemaOutput;
+    use crate::test_support::{analyze_files, analyze_one};
 
     fn assert_ok(source: &str) -> SemaOutput {
         let out = analyze_one(source);
