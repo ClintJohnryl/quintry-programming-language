@@ -3,29 +3,37 @@
 //! `quintry` - command-line driver for the Quintry compiler.
 //!
 //! Commands:
-//!   quintry lex <file>            print the token stream of a file
-//!   quintry parse <file>          print the AST and diagnostics of a file
-//!   quintry check <file>          run semantic analysis and print diagnostics
-//!   quintry hir <file>            print the typed HIR and diagnostics (development)
-//!   quintry mir <file>            print the lowered MIR and diagnostics
-//!   quintry run [--trace] <file>  validate, execute and print the result
+//!   quintry lex <file>      print the token stream of a file
+//!   quintry parse <file>    print the AST and diagnostics of a file
+//!   quintry check <file>    run semantic analysis and print diagnostics
+//!   quintry hir <file>      print the typed HIR and diagnostics (development)
+//!   quintry mir <file>      print the lowered MIR and diagnostics
+//!   quintry codegen <file>  print the generated Cranelift IR
+//!   quintry run <file>      validate and execute (interpreter by default)
 
 use std::io::Write;
 use std::path::Path;
 use std::process::ExitCode;
 
 use qsc::ast::sexpr;
+use qsc::codegen::{self, CodegenError};
 use qsc::diag::{Diag, LineIndex, Severity};
 use qsc::hir::HirModule;
 use qsc::lexer::lex;
-use qsc::mir::interp::{ExecutionResult, InterpreterConfig, RuntimeError, Value, interpret};
+use qsc::mir::interp::{InterpreterConfig, RuntimeError, Value, interpret};
 use qsc::mir::lower::lower;
-use qsc::mir::validate::validate;
+use qsc::mir::validate::{ValidatedProgram, validate};
 use qsc::parser::parse;
-use qsc::sema::{SemaDiagnostic, SourceProvider, analyze};
+use qsc::sema::{SemaDiagnostic, SemaOutput, SourceProvider, analyze};
 
-const USAGE: &str =
-    "usage: quintry <lex|parse|check|hir|mir|run> <file>\n       quintry run --trace <file>";
+const USAGE: &str = "usage: quintry <lex|parse|check|hir|mir|codegen|run> <file>
+       quintry run [--engine interpreter|cranelift] [--trace] <file>";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Engine {
+    Interpreter,
+    Cranelift,
+}
 
 /// Reads module files from the filesystem.
 struct FsProvider;
@@ -44,15 +52,55 @@ fn main() -> ExitCode {
         [cmd, file] if cmd.as_str() == "check" => analyze_file(file, false),
         [cmd, file] if cmd.as_str() == "hir" => analyze_file(file, true),
         [cmd, file] if cmd.as_str() == "mir" => mir_file(file),
-        [cmd, file] if cmd.as_str() == "run" => run_file(file, false),
-        [cmd, flag, file] if cmd.as_str() == "run" && flag.as_str() == "--trace" => {
-            run_file(file, true)
-        }
+        [cmd, file] if cmd.as_str() == "codegen" => codegen_file(file),
+        [cmd, rest @ ..] if cmd.as_str() == "run" => run_command(rest),
         _ => {
             eprintln!("{USAGE}");
             ExitCode::from(2)
         }
     }
+}
+
+fn run_command(args: &[String]) -> ExitCode {
+    let mut trace = false;
+    let mut engine = Engine::Interpreter;
+    let mut file: Option<&str> = None;
+
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--trace" => trace = true,
+            "--engine" => {
+                index += 1;
+                match args.get(index).map(String::as_str) {
+                    Some("interpreter") => engine = Engine::Interpreter,
+                    Some("cranelift") => engine = Engine::Cranelift,
+                    Some(other) => {
+                        eprintln!(
+                            "error: unknown engine `{other}` (expected `interpreter` or `cranelift`)"
+                        );
+                        return ExitCode::from(2);
+                    }
+                    None => {
+                        eprintln!("error: `--engine` needs a value");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            other if file.is_none() => file = Some(other),
+            other => {
+                eprintln!("error: unexpected argument `{other}`");
+                return ExitCode::from(2);
+            }
+        }
+        index += 1;
+    }
+
+    let Some(file) = file else {
+        eprintln!("error: no input file\n{USAGE}");
+        return ExitCode::from(2);
+    };
+    run_file(file, trace, engine)
 }
 
 fn read_source(path: &str) -> Option<String> {
@@ -124,6 +172,29 @@ fn report_sema_diagnostics<'a>(
         }
     }
     failed
+}
+
+fn report_codegen_errors(
+    sources: &[String],
+    modules: &[HirModule],
+    errors: &[CodegenError],
+) -> bool {
+    for error in errors {
+        let location = error.file.as_ref().and_then(|file| {
+            let index = modules.iter().position(|module| &module.path == file)?;
+            let source = &sources[index];
+            let line_index = LineIndex::new(source);
+            Some(format!(
+                "{file}:{}",
+                line_index.render_span(source, error.span.unwrap_or_default())
+            ))
+        });
+        match location {
+            Some(location) => eprintln!("error[E0501]: {} at {location}", error.message),
+            None => eprintln!("error[E0501]: {}", error.message),
+        }
+    }
+    !errors.is_empty()
 }
 
 fn lex_file(path: &str) -> ExitCode {
@@ -222,7 +293,12 @@ fn mir_file(path: &str) -> ExitCode {
     }
 }
 
-fn run_file(path: &str, trace: bool) -> ExitCode {
+/// Runs semantic analysis, lowering and validation; the action only runs on a
+/// fully valid program.
+fn with_validated_mir(
+    path: &str,
+    action: impl FnOnce(&SemaOutput, ValidatedProgram<'_>) -> ExitCode,
+) -> ExitCode {
     let mut provider = FsProvider;
     let output = analyze(Path::new(path), &mut provider);
     let lowered = lower(&output.hir);
@@ -243,24 +319,69 @@ fn run_file(path: &str, trace: bool) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-
-    let config = InterpreterConfig {
-        trace,
-        ..InterpreterConfig::default()
-    };
-    let result = interpret(validated, config);
-    report_execution(&result, &output.hir.modules, &output.sources)
+    action(&output, validated)
 }
 
-fn report_execution(
-    result: &ExecutionResult,
+fn codegen_file(path: &str) -> ExitCode {
+    with_validated_mir(path, |output, validated| {
+        let compiled = codegen::cranelift::compile(validated);
+        if let Some(code) = print_stdout(&compiled.clif) {
+            return code;
+        }
+        match compiled.result {
+            Ok(_) => ExitCode::SUCCESS,
+            Err(errors) => {
+                report_codegen_errors(&output.sources, &output.hir.modules, &errors);
+                ExitCode::FAILURE
+            }
+        }
+    })
+}
+
+fn run_file(path: &str, trace: bool, engine: Engine) -> ExitCode {
+    with_validated_mir(path, |output, validated| match engine {
+        Engine::Interpreter => {
+            let config = InterpreterConfig {
+                trace,
+                ..InterpreterConfig::default()
+            };
+            let result = interpret(validated, config);
+            report_outcome(
+                &result.value,
+                &result.trace,
+                &output.hir.modules,
+                &output.sources,
+            )
+        }
+        Engine::Cranelift => {
+            let compiled = codegen::cranelift::compile(validated);
+            if trace && let Some(code) = print_stdout(&compiled.clif) {
+                return code;
+            }
+            match compiled.result {
+                Ok(program) => {
+                    let value = program.run();
+                    report_outcome(&value, &[], &output.hir.modules, &output.sources)
+                }
+                Err(errors) => {
+                    report_codegen_errors(&output.sources, &output.hir.modules, &errors);
+                    ExitCode::FAILURE
+                }
+            }
+        }
+    })
+}
+
+fn report_outcome(
+    value: &Result<Value, RuntimeError>,
+    trace: &[String],
     modules: &[HirModule],
     sources: &[String],
 ) -> ExitCode {
-    for line in &result.trace {
+    for line in trace {
         eprintln!("{line}");
     }
-    match &result.value {
+    match value {
         Ok(value) => {
             if *value != Value::Unit
                 && let Some(code) = print_stdout(&format!("{value}\n"))

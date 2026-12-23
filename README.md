@@ -33,6 +33,8 @@ cargo run -- hir path/to/file.q     # typed HIR (development)
 cargo run -- mir path/to/file.q     # lowered MIR
 cargo run -- run path/to/file.q     # validate + execute
 cargo run -- run --trace path/to/file.q
+cargo run -- codegen path/to/file.q # generated Cranelift IR
+cargo run -- run --engine cranelift path/to/file.q
 ```
 
 ## Development environment
