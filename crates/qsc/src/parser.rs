@@ -226,13 +226,24 @@ impl<'src> Parser<'src> {
         let first = self.expect_ident();
         let mut span = first.span;
         let mut segments = vec![first];
+        let mut generic_args = Vec::new();
         while self.at(ColonColon) {
             self.bump();
+            if self.at(Lt) {
+                // Turbofish: `f::<Int>` (the `::` has been consumed).
+                generic_args = self.parse_type_args();
+                span = span.join(self.prev_span());
+                break;
+            }
             let segment = self.expect_ident();
             span = span.join(segment.span);
             segments.push(segment);
         }
-        Path { segments, span }
+        Path {
+            segments,
+            generic_args,
+            span,
+        }
     }
 
     fn parse_fn(&mut self) -> FnDecl {

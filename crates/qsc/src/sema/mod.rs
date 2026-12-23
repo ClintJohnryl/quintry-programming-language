@@ -15,6 +15,7 @@
 //! AST consumed here.
 
 pub mod exhaustiveness;
+pub mod infer;
 pub mod resolve;
 pub mod typeck;
 

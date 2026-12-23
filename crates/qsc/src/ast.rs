@@ -30,6 +30,9 @@ pub struct Ident {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Path {
     pub segments: Vec<Ident>,
+    /// Turbofish arguments (`f::<Int>`). Only meaningful in expression paths;
+    /// other uses are rejected during semantic analysis.
+    pub generic_args: Vec<TypeExpr>,
     pub span: Span,
 }
 

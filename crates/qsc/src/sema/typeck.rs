@@ -36,11 +36,12 @@ use crate::hir::{
     DefId, DefInfo, DefKind, HirBlock, HirConst, HirEnum, HirExpr, HirExprKind, HirField,
     HirFieldInit, HirFn, HirItem, HirLet, HirMatchArm, HirModule, HirParam, HirPattern,
     HirPatternKind, HirProgram, HirStmt, HirStruct, HirTheorem, HirTypeAlias, HirVariant, LocalId,
-    LocalInfo, ModuleId, Type,
+    LocalInfo, ModuleId, ParamId, ParamRef, Type,
 };
 
 use super::SemaDiagnostic;
 use super::exhaustiveness::{CtorInfo, Pat, is_useful};
+use super::infer;
 use super::resolve::{PathMode, PathTarget, Resolution};
 
 pub struct CheckOutput {
@@ -121,10 +122,6 @@ impl Checker<'_> {
         });
     }
 
-    fn unsupported(&mut self, span: Span, message: impl Into<String>) {
-        self.error("E0310", span, message);
-    }
-
     fn location(&self, module: ModuleId, span: Span) -> String {
         let source = self.resolution.source(module);
         let index = LineIndex::new(source);
@@ -136,18 +133,20 @@ impl Checker<'_> {
             .expect("declaration items always have a DefId")
     }
 
-    // -- generics (unsupported in M3) ----------------------------------------
+    // -- generic parameter scoping ---------------------------------------------
 
-    fn begin_type_params(&mut self, generics: &[ast::Ident]) -> HashMap<String, Type> {
+    fn begin_type_params(&mut self, def: DefId, generics: &[ast::Ident]) -> HashMap<String, Type> {
         let saved = std::mem::take(&mut self.type_params);
-        if let Some(first) = generics.first() {
-            let span = first.span.join(generics.last().expect("non-empty").span);
-            self.unsupported(
-                span,
-                "generic parameters are not supported yet (planned for M6)",
-            );
-            for generic in generics {
-                self.type_params.insert(generic.name.clone(), Type::Error);
+        if !generics.is_empty() {
+            let ids = self.resolution.def(def).generic_params.clone();
+            for (generic, id) in generics.iter().zip(ids) {
+                self.type_params.insert(
+                    generic.name.clone(),
+                    Type::Param(ParamRef {
+                        id,
+                        name: generic.name.clone(),
+                    }),
+                );
             }
         }
         saved
@@ -191,7 +190,7 @@ impl Checker<'_> {
     }
 
     fn signature_fn(&mut self, def: DefId, decl: &ast::FnDecl) {
-        let saved = self.begin_type_params(&decl.generics);
+        let saved = self.begin_type_params(def, &decl.generics);
         let mut params = Vec::new();
         for param in &decl.params {
             params.push(self.resolve_type(&param.ty));
@@ -211,7 +210,7 @@ impl Checker<'_> {
     }
 
     fn signature_struct(&mut self, def: DefId, decl: &ast::StructDecl, item_index: usize) {
-        let saved = self.begin_type_params(&decl.generics);
+        let saved = self.begin_type_params(def, &decl.generics);
         let mut fields: Vec<HirField> = Vec::new();
         let mut seen: HashMap<String, Span> = HashMap::new();
         for (index, field) in decl.fields.iter().enumerate() {
@@ -244,8 +243,25 @@ impl Checker<'_> {
     }
 
     fn signature_enum(&mut self, def: DefId, decl: &ast::EnumDecl, item_index: usize) {
-        let saved = self.begin_type_params(&decl.generics);
+        let saved = self.begin_type_params(def, &decl.generics);
         let variant_defs = self.resolution.def(def).variant_defs.clone();
+        // The enum's own parameters, as they appear in variant constructor
+        // types: `Some(T)` is `fn(T) -> Option<T>`.
+        let param_types: Vec<Type> = decl
+            .generics
+            .iter()
+            .zip(self.resolution.def(def).generic_params.iter().copied())
+            .map(|(generic, id)| {
+                Type::Param(ParamRef {
+                    id,
+                    name: generic.name.clone(),
+                })
+            })
+            .collect();
+        let enum_type = Type::Adt {
+            def,
+            args: param_types,
+        };
         let mut variants: Vec<HirVariant> = Vec::new();
         let mut seen: HashMap<String, Span> = HashMap::new();
         for (index, variant) in decl.variants.iter().enumerate() {
@@ -264,9 +280,9 @@ impl Checker<'_> {
                 fields.push(self.resolve_type(field));
             }
             self.def_types[variant_def.0 as usize] = if fields.is_empty() {
-                Type::adt(def)
+                enum_type.clone()
             } else {
-                Type::fn_type(fields.clone(), Type::adt(def))
+                Type::fn_type(fields.clone(), enum_type.clone())
             };
             variants.push(HirVariant {
                 def: variant_def,
@@ -292,7 +308,26 @@ impl Checker<'_> {
     }
 
     fn signature_type_alias(&mut self, def: DefId, decl: &ast::TypeAliasDecl, item_index: usize) {
-        let target = self.resolve_alias(def, decl.name.span);
+        // Resolve the declaration's own target with its parameters as
+        // arguments: the cached target keeps its parameters.
+        let own_args: Vec<Type> = self
+            .resolution
+            .def(def)
+            .generic_params
+            .iter()
+            .enumerate()
+            .map(|(index, id)| {
+                Type::Param(ParamRef {
+                    id: *id,
+                    name: decl
+                        .generics
+                        .get(index)
+                        .map(|generic| generic.name.clone())
+                        .unwrap_or_default(),
+                })
+            })
+            .collect();
+        let target = self.resolve_alias(def, decl.name.span, own_args);
         self.items[self.module.0 as usize][item_index] = Some(HirItem::TypeAlias(HirTypeAlias {
             def,
             name: decl.name.name.clone(),
@@ -315,78 +350,124 @@ impl Checker<'_> {
 
     // -- type resolution -------------------------------------------------------
 
-    fn resolve_alias(&mut self, def: DefId, use_span: Span) -> Type {
-        if let Some(target) = &self.alias_targets[def.0 as usize] {
-            return target.clone();
-        }
-        if self.alias_in_progress[def.0 as usize] {
-            let name = self.resolution.def(def).name.clone();
-            self.error(
-                "E0303",
-                use_span,
-                format!("cyclic type alias involving `{name}`"),
-            );
-            return Type::Error;
-        }
+    fn resolve_alias(&mut self, def: DefId, use_span: Span, args: Vec<Type>) -> Type {
+        let target = if let Some(target) = &self.alias_targets[def.0 as usize] {
+            target.clone()
+        } else {
+            if self.alias_in_progress[def.0 as usize] {
+                let name = self.resolution.def(def).name.clone();
+                self.error(
+                    "E0303",
+                    use_span,
+                    format!("cyclic type alias involving `{name}`"),
+                );
+                return Type::Error;
+            }
 
-        let data = self.resolution.def(def).clone();
-        let item = self.resolution.modules[data.module.0 as usize]
-            .program
-            .items[data.item_index]
-            .clone();
-        let Item::TypeAlias(decl) = item else {
-            return Type::Error;
+            let data = self.resolution.def(def).clone();
+            let item = self.resolution.modules[data.module.0 as usize]
+                .program
+                .items[data.item_index]
+                .clone();
+            let Item::TypeAlias(decl) = item else {
+                return Type::Error;
+            };
+
+            self.alias_in_progress[def.0 as usize] = true;
+            let saved_module = self.module;
+            self.module = data.module;
+            let saved = self.begin_type_params(def, &decl.generics);
+            let target = self.resolve_type(&decl.ty);
+            self.end_type_params(saved);
+            self.module = saved_module;
+            self.alias_in_progress[def.0 as usize] = false;
+
+            self.alias_targets[def.0 as usize] = Some(target.clone());
+            target
         };
 
-        self.alias_in_progress[def.0 as usize] = true;
-        let saved_module = self.module;
-        self.module = data.module;
-        let saved = self.begin_type_params(&decl.generics);
-        let target = self.resolve_type(&decl.ty);
-        self.end_type_params(saved);
-        self.module = saved_module;
-        self.alias_in_progress[def.0 as usize] = false;
+        // Generic aliases are expanded per use; the cached target keeps its
+        // parameters.
+        let params = self.resolution.def(def).generic_params.clone();
+        let subst: HashMap<ParamId, Type> = params.into_iter().zip(args).collect();
+        target.substitute(&subst)
+    }
 
-        self.alias_targets[def.0 as usize] = Some(target.clone());
-        target
+    /// Resolves a named type (struct, enum or alias) with its type arguments.
+    fn resolve_named_type(&mut self, def: DefId, args: &[ast::TypeExpr], span: Span) -> Type {
+        let params = self.resolution.def(def).generic_params.clone();
+        let name = self.resolution.def(def).name.clone();
+        let kind = self.resolution.def(def).kind;
+        if args.len() != params.len() {
+            self.error(
+                "E0702",
+                span,
+                format!(
+                    "`{name}` expects {} type argument(s), found {}",
+                    params.len(),
+                    args.len()
+                ),
+            );
+        }
+        let mut resolved: Vec<Type> = args.iter().map(|arg| self.resolve_type(arg)).collect();
+        resolved.resize(params.len(), Type::Error);
+        resolved.truncate(params.len());
+        match kind {
+            DefKind::Struct | DefKind::Enum => Type::Adt {
+                def,
+                args: resolved,
+            },
+            DefKind::TypeAlias => self.resolve_alias(def, span, resolved),
+            _ => {
+                self.error("E0305", span, "expected a type");
+                Type::Error
+            }
+        }
     }
 
     fn resolve_type(&mut self, ty: &ast::TypeExpr) -> Type {
         match &ty.kind {
             ast::TypeExprKind::Path { name, generics } => {
-                if let Some(param) = self.type_params.get(&name.name) {
+                if let Some(param) = self.type_params.get(&name.name).cloned() {
+                    if !generics.is_empty() {
+                        self.error(
+                            "E0703",
+                            ty.span,
+                            format!("type parameter `{}` cannot take type arguments", name.name),
+                        );
+                    }
                     return param.clone();
                 }
-                if !generics.is_empty() {
-                    self.unsupported(
-                        ty.span,
-                        "generic type arguments are not supported yet (planned for M6)",
-                    );
-                    return Type::Error;
-                }
                 match name.name.as_str() {
-                    "Int" => Type::Int,
-                    "Bool" => Type::Bool,
-                    "Unit" => Type::Unit,
-                    "Never" => Type::Never,
-                    "Text" => Type::Text,
+                    "Int" | "Bool" | "Unit" | "Never" | "Text" => {
+                        if !generics.is_empty() {
+                            self.error(
+                                "E0703",
+                                ty.span,
+                                format!("`{}` takes no type arguments", name.name),
+                            );
+                        }
+                        match name.name.as_str() {
+                            "Int" => Type::Int,
+                            "Bool" => Type::Bool,
+                            "Unit" => Type::Unit,
+                            "Never" => Type::Never,
+                            _ => Type::Text,
+                        }
+                    }
                     _ => {
                         let path = ast::Path {
                             segments: vec![name.clone()],
+                            generic_args: Vec::new(),
                             span: ty.span,
                         };
                         match self
                             .resolution
                             .resolve_path(self.module, &path, PathMode::Type)
                         {
-                            Ok(PathTarget::Def(def)) => match self.resolution.def(def).kind {
-                                DefKind::Struct | DefKind::Enum => Type::adt(def),
-                                DefKind::TypeAlias => self.resolve_alias(def, ty.span),
-                                _ => {
-                                    self.error("E0305", ty.span, "expected a type");
-                                    Type::Error
-                                }
-                            },
+                            Ok(PathTarget::Def(def)) => {
+                                self.resolve_named_type(def, generics, ty.span)
+                            }
                             Ok(PathTarget::Module(_)) => {
                                 self.error("E0305", ty.span, "expected a type, found a module");
                                 Type::Error
@@ -457,7 +538,13 @@ impl Checker<'_> {
             Type::Fn { params, ret } => (params, *ret),
             _ => (Vec::new(), Type::Unit),
         };
-        let mut ctx = FnCtx::new(ret.clone());
+        let generics: Vec<(ParamId, String)> = decl
+            .generics
+            .iter()
+            .zip(self.resolution.def(def).generic_params.iter().copied())
+            .map(|(generic, id)| (id, generic.name.clone()))
+            .collect();
+        let mut ctx = FnCtx::new(ret.clone(), generics);
 
         for (param, ty) in decl.params.iter().zip(param_types) {
             let local = ctx.push_local(LocalInfo {
@@ -527,7 +614,7 @@ impl Checker<'_> {
 
     fn check_const(&mut self, def: DefId, decl: &ast::ConstDecl) -> HirConst {
         let expected = self.def_types[def.0 as usize].clone();
-        let mut ctx = FnCtx::new(Type::Unit);
+        let mut ctx = FnCtx::new(Type::Unit, Vec::new());
         let value = self.check_expr(&mut ctx, &decl.value);
         self.coerce(
             &expected,
@@ -629,11 +716,23 @@ impl Checker<'_> {
             ExprKind::Field { base, field } => {
                 let base = self.check_expr(ctx, base);
                 let (index, name, ty) = match &base.ty {
-                    Type::Adt { def, .. } => {
+                    Type::Adt { def, args } => {
+                        let subst: HashMap<ParamId, Type> = self
+                            .resolution
+                            .def(*def)
+                            .generic_params
+                            .iter()
+                            .copied()
+                            .zip(args.iter().cloned())
+                            .collect();
                         let fields = self.struct_fields[def.0 as usize].clone();
                         match fields {
                             Some(fields) => match fields.iter().find(|f| f.name == field.name) {
-                                Some(found) => (found.index, found.name.clone(), found.ty.clone()),
+                                Some(found) => (
+                                    found.index,
+                                    found.name.clone(),
+                                    found.ty.substitute(&subst),
+                                ),
                                 None => {
                                     self.error(
                                         "E0309",
@@ -679,46 +778,12 @@ impl Checker<'_> {
             ExprKind::Call { callee, args } => {
                 let callee = self.check_expr(ctx, callee);
                 let args: Vec<HirExpr> = args.iter().map(|arg| self.check_expr(ctx, arg)).collect();
-                let ty = match &callee.ty {
-                    Type::Fn { params, ret } => {
-                        if args.len() != params.len() {
-                            self.error(
-                                "E0306",
-                                span,
-                                format!(
-                                    "this call takes {} argument{}, but {} {} supplied",
-                                    params.len(),
-                                    if params.len() == 1 { "" } else { "s" },
-                                    args.len(),
-                                    if args.len() == 1 { "was" } else { "were" },
-                                ),
-                            );
-                        }
-                        for (index, (param, arg)) in params.iter().zip(args.iter()).enumerate() {
-                            self.coerce(
-                                param,
-                                &arg.ty,
-                                arg.span,
-                                &format!("argument {} of this call", index + 1),
-                            );
-                        }
-                        (**ret).clone()
-                    }
-                    Type::Error => Type::Error,
-                    other => {
-                        self.error(
-                            "E0308",
-                            callee.span,
-                            format!("expected a function, found `{other}`"),
-                        );
-                        Type::Error
-                    }
-                };
+                let (ty, type_args) = self.check_call(ctx, &callee, &args, span);
                 self.expr(
                     HirExprKind::Call {
                         callee: Box::new(callee),
                         args,
-                        type_args: Vec::new(),
+                        type_args,
                     },
                     ty,
                     span,
@@ -875,6 +940,13 @@ impl Checker<'_> {
         if path.segments.len() == 1
             && let Some(local) = ctx.lookup(&path.segments[0].name)
         {
+            if !path.generic_args.is_empty() {
+                self.error(
+                    "E0703",
+                    path.span,
+                    "generic arguments cannot be applied to a local binding",
+                );
+            }
             let ty = ctx.local(local).ty.clone();
             return self.expr(HirExprKind::Local(local), ty, span);
         }
@@ -883,15 +955,34 @@ impl Checker<'_> {
             .resolve_path(self.module, path, PathMode::Value)
         {
             Ok(PathTarget::Def(def)) => {
-                let ty = self.def_types[def.0 as usize].clone();
-                self.expr(
-                    HirExprKind::Item {
-                        def,
-                        args: Vec::new(),
-                    },
-                    ty,
-                    span,
-                )
+                let mut ty = self.def_types[def.0 as usize].clone();
+                let mut args = Vec::new();
+                if !path.generic_args.is_empty() {
+                    let generic_params = self.resolution.def(def).generic_params.clone();
+                    let name = self.resolution.def(def).name.clone();
+                    if path.generic_args.len() != generic_params.len() {
+                        self.error(
+                            "E0702",
+                            path.span,
+                            format!(
+                                "`{name}` expects {} type argument(s), found {}",
+                                generic_params.len(),
+                                path.generic_args.len()
+                            ),
+                        );
+                    }
+                    args = path
+                        .generic_args
+                        .iter()
+                        .map(|arg| self.resolve_type(arg))
+                        .collect();
+                    args.resize(generic_params.len(), Type::Error);
+                    args.truncate(generic_params.len());
+                    let subst: HashMap<ParamId, Type> =
+                        generic_params.iter().copied().zip(args.iter().cloned()).collect();
+                    ty = ty.substitute(&subst);
+                }
+                self.expr(HirExprKind::Item { def, args }, ty, span)
             }
             Ok(PathTarget::Module(_)) => {
                 // Unreachable for `PathMode::Value`, kept for totality.
@@ -951,10 +1042,63 @@ impl Checker<'_> {
 
         let struct_name = def.map(|def| self.resolution.def(def).name.clone());
         let struct_fields = def.and_then(|def| self.struct_fields[def.0 as usize].clone());
-        let mut hir_fields = Vec::new();
-        let mut seen: Vec<String> = Vec::new();
+        let generic_params = def
+            .map(|def| self.resolution.def(def).generic_params.clone())
+            .unwrap_or_default();
+
+        // Explicit turbofish arguments, if any.
+        let mut subst: HashMap<ParamId, Type> = HashMap::new();
+        if !path.generic_args.is_empty() {
+            if path.generic_args.len() != generic_params.len() {
+                self.error(
+                    "E0702",
+                    path.span,
+                    format!(
+                        "`{}` expects {} type argument(s), found {}",
+                        struct_name.as_deref().unwrap_or("<error>"),
+                        generic_params.len(),
+                        path.generic_args.len()
+                    ),
+                );
+            }
+            for (param, arg) in generic_params.iter().zip(path.generic_args.iter()) {
+                let resolved = self.resolve_type(arg);
+                subst.insert(*param, resolved);
+            }
+        }
+
+        // First pass: check values and infer type arguments silently.
+        let mut checked: Vec<(&ast::FieldInit, HirExpr)> = Vec::new();
         for init in fields {
             let value = self.check_expr(ctx, &init.value);
+            if let Some(struct_fields) = &struct_fields
+                && let Some(found) = struct_fields.iter().find(|f| f.name == init.name.name)
+            {
+                let _ = infer::unify(&found.ty, &value.ty, &mut subst);
+            }
+            checked.push((init, value));
+        }
+
+        // Every type parameter must be determined.
+        for param in &generic_params {
+            if !subst.contains_key(param) {
+                self.error(
+                    "E0705",
+                    span,
+                    format!(
+                        "cannot infer type argument `?{}` of `{}`",
+                        param.0,
+                        struct_name.as_deref().unwrap_or("<error>")
+                    ),
+                );
+                subst.insert(*param, Type::Error);
+            }
+        }
+
+        // Second pass: field validation with substituted types.
+        let mut hir_fields = Vec::new();
+        let mut seen: Vec<String> = Vec::new();
+        for (init, value) in checked {
             if seen.contains(&init.name.name) {
                 self.error(
                     "E0302",
@@ -967,8 +1111,9 @@ impl Checker<'_> {
                 Some(struct_fields) => {
                     match struct_fields.iter().find(|f| f.name == init.name.name) {
                         Some(found) => {
+                            let expected = found.ty.substitute(&subst);
                             self.coerce(
-                                &found.ty,
+                                &expected,
                                 &value.ty,
                                 init.value.span,
                                 "a struct field initializer",
@@ -1027,12 +1172,16 @@ impl Checker<'_> {
             }
         }
 
+        let args: Vec<Type> = generic_params
+            .iter()
+            .map(|param| subst.get(param).cloned().unwrap_or(Type::Error))
+            .collect();
         self.expr(
             HirExprKind::Struct {
                 def,
                 fields: hir_fields,
             },
-            Type::adt(def),
+            Type::Adt { def, args },
             span,
         )
     }
@@ -1196,6 +1345,13 @@ impl Checker<'_> {
         expected: &Type,
         span: Span,
     ) -> HirPattern {
+        if !path.generic_args.is_empty() {
+            self.error(
+                "E0703",
+                path.span,
+                "generic arguments are not allowed in patterns",
+            );
+        }
         // A bare single-segment name that does not resolve to a variant is a
         // fresh binding (`_` was already turned into a wildcard by the parser).
         if args.is_none() && path.segments.len() == 1 {
@@ -1271,10 +1427,30 @@ impl Checker<'_> {
             .iter()
             .position(|candidate| *candidate == variant)
             .unwrap_or(0) as u32;
-        self.coerce(expected, &Type::adt(parent), span, "an enum pattern");
+
+        // The scrutinee must be the variant's enum; its type arguments
+        // instantiate the payload types.
+        let generic_params = self.resolution.def(parent).generic_params.clone();
+        let enum_args: Vec<Type> = match expected {
+            Type::Adt { def, args } if *def == parent => args.clone(),
+            Type::Error => vec![Type::Error; generic_params.len()],
+            other => {
+                self.error(
+                    "E0603",
+                    span,
+                    format!(
+                        "this pattern matches `{}`, but the scrutinee has type `{other}`",
+                        self.resolution.def(parent).name
+                    ),
+                );
+                vec![Type::Error; generic_params.len()]
+            }
+        };
+        let subst: HashMap<ParamId, Type> =
+            generic_params.iter().copied().zip(enum_args.iter().cloned()).collect();
 
         let payload: Vec<Type> = match &self.def_types[variant.0 as usize] {
-            Type::Fn { params, .. } => params.clone(),
+            Type::Fn { params, .. } => params.iter().map(|param| param.substitute(&subst)).collect(),
             _ => Vec::new(),
         };
         let variant_name = self.resolution.def(variant).name.clone();
@@ -1318,7 +1494,12 @@ impl Checker<'_> {
                 index,
                 args: hir_args,
             },
-            ty: Type::adt(parent),
+            // Concrete for monomorphization; `Error` when the scrutinee was
+            // not the right enum.
+            ty: Type::Adt {
+                def: parent,
+                args: enum_args,
+            },
             span,
         }
     }
@@ -1388,6 +1569,114 @@ impl Checker<'_> {
                 format!("({inner})")
             }
         }
+    }
+
+    /// Checks a call and infers the callee's type arguments from the actual
+    /// arguments (or takes them from an explicit turbofish on the callee).
+    /// Returns the result type and the instantiation arguments.
+    fn check_call(
+        &mut self,
+        ctx: &FnCtx,
+        callee: &HirExpr,
+        args: &[HirExpr],
+        span: Span,
+    ) -> (Type, Vec<Type>) {
+        let Type::Fn { params, ret } = &callee.ty else {
+            if callee.ty.is_error() {
+                return (Type::Error, Vec::new());
+            }
+            self.error(
+                "E0308",
+                callee.span,
+                format!("expected a function, found `{}`", callee.ty),
+            );
+            return (Type::Error, Vec::new());
+        };
+        let params = params.clone();
+        let ret = (**ret).clone();
+
+        if args.len() != params.len() {
+            self.error(
+                "E0306",
+                span,
+                format!(
+                    "this call takes {} argument{}, but {} {} supplied",
+                    params.len(),
+                    if params.len() == 1 { "" } else { "s" },
+                    args.len(),
+                    if args.len() == 1 { "was" } else { "were" },
+                ),
+            );
+        }
+
+        // The callee's parameters in declaration order. For direct calls the
+        // declaration is authoritative; for indirect calls they are collected
+        // from the function type.
+        let mut type_params: Vec<ParamId> = Vec::new();
+        let mut subst: HashMap<ParamId, Type> = HashMap::new();
+        let mut item_callee = false;
+        if let HirExprKind::Item { def, args: explicit } = &callee.kind {
+            item_callee = true;
+            type_params = self.resolution.def(*def).generic_params.clone();
+            for (param, arg) in type_params.iter().zip(explicit.iter()) {
+                subst.insert(*param, arg.clone());
+            }
+        } else {
+            infer::collect_params(&ret, &mut type_params);
+            for param in &params {
+                infer::collect_params(param, &mut type_params);
+            }
+        }
+
+        // Infer silently; mismatches are reported once by the coercion pass.
+        for (param, arg) in params.iter().zip(args.iter()) {
+            let _ = infer::unify(param, &arg.ty, &mut subst);
+        }
+
+        // Every parameter of the callee must be determined.
+        for param in &type_params {
+            if subst.contains_key(param) {
+                continue;
+            }
+            if let Some((_, name)) = ctx.generics.iter().find(|(id, _)| id == param) {
+                // Recursive instantiation with the enclosing function's own
+                // rigid parameter: `T` instantiates to `T`.
+                subst.insert(
+                    *param,
+                    Type::Param(ParamRef {
+                        id: *param,
+                        name: name.clone(),
+                    }),
+                );
+            } else {
+                self.error(
+                    "E0705",
+                    span,
+                    format!("cannot infer type argument `?{}` of this call", param.0),
+                );
+                subst.insert(*param, Type::Error);
+            }
+        }
+
+        for (index, (param, arg)) in params.iter().zip(args.iter()).enumerate() {
+            let expected = param.substitute(&subst);
+            self.coerce(
+                &expected,
+                &arg.ty,
+                arg.span,
+                &format!("argument {} of this call", index + 1),
+            );
+        }
+
+        let type_args: Vec<Type> = if item_callee {
+            type_params
+                .iter()
+                .map(|param| subst.get(param).cloned().unwrap_or(Type::Error))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        (ret.substitute(&subst), type_args)
     }
 
     fn check_binary(&mut self, op: BinaryOp, lhs: &HirExpr, rhs: &HirExpr, span: Span) -> Type {
@@ -1548,6 +1837,9 @@ impl Checker<'_> {
 
 struct FnCtx {
     ret: Type,
+    /// The enclosing function's generic parameters (id, name): rigid inside
+    /// the body.
+    generics: Vec<(ParamId, String)>,
     params: Vec<HirParam>,
     locals: Vec<LocalInfo>,
     scopes: Vec<HashMap<String, LocalId>>,
@@ -1555,9 +1847,10 @@ struct FnCtx {
 }
 
 impl FnCtx {
-    fn new(ret: Type) -> Self {
+    fn new(ret: Type, generics: Vec<(ParamId, String)>) -> Self {
         FnCtx {
             ret,
+            generics,
             params: Vec::new(),
             locals: Vec::new(),
             scopes: vec![HashMap::new()],
@@ -1956,16 +2249,100 @@ mod tests {
         assert!(codes(&out).contains(&"E0301"), "{:?}", out.diagnostics);
     }
 
+    fn fn_named<'a>(out: &'a SemaOutput, name: &str) -> &'a HirFn {
+        out.hir.modules[0]
+            .items
+            .iter()
+            .find_map(|item| match item {
+                HirItem::Fn(f) if f.name == name => Some(f),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no function named {name}"))
+    }
+
     #[test]
-    fn generics_are_unsupported_without_cascade() {
-        let out = analyze_one("fn identity<T>(x: T) -> T { x }");
-        assert!(codes(&out).contains(&"E0310"));
-        assert_eq!(
-            codes(&out).iter().filter(|code| **code == "E0301").count(),
-            0,
-            "T must not produce unresolved-name errors: {:?}",
-            out.diagnostics
+    fn generic_function_typechecks_and_infers() {
+        let out = assert_ok(
+            "fn identity<T>(value: T) -> T { value } \
+             fn main() -> Int { identity(42) }",
         );
+        let main = fn_named(&out, "main");
+        let tail = main.body.tail.as_ref().unwrap();
+        let HirExprKind::Call { type_args, .. } = &tail.kind else {
+            panic!("expected a call");
+        };
+        assert_eq!(type_args, &vec![Type::Int]);
+    }
+
+    #[test]
+    fn explicit_turbofish_arguments() {
+        assert_ok(
+            "fn identity<T>(value: T) -> T { value } \
+             fn main() -> Bool { identity::<Bool>(true) }",
+        );
+    }
+
+    #[test]
+    fn wrong_generic_arity_reports_error() {
+        let out = analyze_one(
+            "fn identity<T>(value: T) -> T { value } \
+             fn main() -> Int { identity::<Int, Bool>(1) }",
+        );
+        assert!(codes(&out).contains(&"E0702"), "{:?}", out.diagnostics);
+    }
+
+    #[test]
+    fn generic_parameters_are_rigid_in_bodies() {
+        let out = analyze_one("fn bad<T>(x: T) -> Int { x + 1 }");
+        assert!(codes(&out).contains(&"E0307"), "{:?}", out.diagnostics);
+    }
+
+    #[test]
+    fn generic_struct_construction_infers_arguments() {
+        let out = assert_ok(
+            "struct Pair<T, U> { first: T, second: U } \
+             fn main() -> Int { let p = Pair { first: 1, second: true }; p.first }",
+        );
+        let main = fn_named(&out, "main");
+        let HirStmt::Let(stmt) = &main.body.stmts[0] else {
+            panic!("expected let");
+        };
+        match &stmt.ty {
+            Type::Adt { def, args } => {
+                assert_eq!(out.hir.defs[def.0 as usize].name, "Pair");
+                assert_eq!(args, &vec![Type::Int, Type::Bool]);
+            }
+            other => panic!("expected Pair, got {other}"),
+        }
+    }
+
+    #[test]
+    fn unconstrained_generic_construction_reports_error() {
+        let out = analyze_one("struct Marker<T> { x: Int } fn main() { let m = Marker { x: 1 }; }");
+        assert!(codes(&out).contains(&"E0705"), "{:?}", out.diagnostics);
+    }
+
+    #[test]
+    fn generic_enum_payloads_are_substituted_from_the_scrutinee() {
+        assert_ok(
+            "enum Option<T> { Some(T), None } \
+             fn unwrap_or(o: Option<Int>, fallback: Int) -> Int { \
+                 match o { Option::Some(v) => v, Option::None => fallback } }",
+        );
+    }
+
+    #[test]
+    fn generic_return_type_must_match() {
+        let out = analyze_one(
+            "fn identity<T>(value: T) -> T { value } \
+             fn main() -> Bool { identity(1) }",
+        );
+        assert!(codes(&out).contains(&"E0304"), "{:?}", out.diagnostics);
+    }
+
+    #[test]
+    fn recursive_generic_call_typechecks() {
+        assert_ok("fn count<T>(x: T) -> Int { count(x) }");
     }
 
     #[test]

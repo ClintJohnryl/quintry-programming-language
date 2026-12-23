@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 
 use crate::ast::{self, Item, Program};
 use crate::diag::{LineIndex, Span};
-use crate::hir::{DefId, DefKind, HirImport, ModuleId};
+use crate::hir::{DefId, DefKind, HirImport, ModuleId, ParamId};
 use crate::lexer::lex;
 use crate::parser::parse;
 
@@ -75,6 +75,8 @@ pub struct DefData {
     pub variant_index: Option<usize>,
     /// For enums: its variants in declaration order.
     pub variant_defs: Vec<DefId>,
+    /// Generic parameters of this declaration (for variants: its enum's).
+    pub generic_params: Vec<ParamId>,
 }
 
 #[derive(Clone, Debug)]
@@ -289,6 +291,7 @@ pub fn resolve(entry_path: &Path, provider: &mut dyn SourceProvider) -> ResolveO
         loaded: HashMap::new(),
         loading: Vec::new(),
         diagnostics: Vec::new(),
+        next_param: 0,
     };
     resolver.run(entry_path);
     let resolution = Resolution {
@@ -308,6 +311,7 @@ struct Resolver<'a> {
     loaded: HashMap<PathBuf, ModuleId>,
     loading: Vec<PathBuf>,
     diagnostics: Vec<SemaDiagnostic>,
+    next_param: u32,
 }
 
 impl Resolver<'_> {
@@ -469,6 +473,7 @@ impl Resolver<'_> {
             Item::Fn(decl) => {
                 let def =
                     self.new_def(module, &decl.name.name, DefKind::Fn, decl.span, index, None);
+                self.assign_params(def, &decl.generics);
                 self.declare(
                     module,
                     &decl.name.name,
@@ -505,6 +510,7 @@ impl Resolver<'_> {
                     index,
                     None,
                 );
+                self.assign_params(def, &decl.generics);
                 self.declare(
                     module,
                     &decl.name.name,
@@ -535,6 +541,10 @@ impl Resolver<'_> {
                     ));
                 }
                 self.defs[def.0 as usize].variant_defs = variants;
+                let param_ids = self.assign_params(def, &decl.generics);
+                for variant in self.defs[def.0 as usize].variant_defs.clone() {
+                    self.defs[variant.0 as usize].generic_params = param_ids.clone();
+                }
                 self.declare(
                     module,
                     &decl.name.name,
@@ -553,6 +563,7 @@ impl Resolver<'_> {
                     index,
                     None,
                 );
+                self.assign_params(def, &decl.generics);
                 self.declare(
                     module,
                     &decl.name.name,
@@ -583,8 +594,18 @@ impl Resolver<'_> {
         }
     }
 
-    fn new_def(
-        &mut self,
+    /// Assigns stable generic-parameter ids to a declaration.
+    fn assign_params(&mut self, def: DefId, generics: &[ast::Ident]) -> Vec<ParamId> {
+        let mut ids = Vec::with_capacity(generics.len());
+        for _ in generics {
+            ids.push(ParamId(self.next_param));
+            self.next_param += 1;
+        }
+        self.defs[def.0 as usize].generic_params = ids.clone();
+        ids
+    }
+
+    fn new_def(&mut self,
         module: ModuleId,
         name: &str,
         kind: DefKind,
@@ -602,6 +623,7 @@ impl Resolver<'_> {
             item_index,
             variant_index,
             variant_defs: Vec::new(),
+            generic_params: Vec::new(),
         });
         id
     }
@@ -694,6 +716,15 @@ impl Resolver<'_> {
             .collect();
 
         for (module, decl) in imports {
+            if !decl.path.generic_args.is_empty() {
+                self.error(
+                    module,
+                    "E0703",
+                    decl.path.span,
+                    "generic arguments are not allowed in `use` declarations",
+                );
+                continue;
+            }
             match resolve_path_in(
                 &self.modules,
                 &self.defs,

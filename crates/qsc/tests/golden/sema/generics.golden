@@ -1,0 +1,74 @@
+== hir ==
+(program
+  (module id=0 name="main" path="main.q"
+    (struct @1:1-4:2 def=0 name="Pair"
+      (field @2:5-2:13 index=0 name="first" type=T)
+      (field @3:5-3:14 index=1 name="second" type=U))
+    (enum @6:1-9:2 def=1 name="Option"
+      (variant @7:5-7:12 def=2 name="Some" field=T)
+      (variant @8:5-8:9 def=3 name="None"))
+    (fn @11:1-13:2 def=4 name="identity" ret=T
+      (params
+        (param @11:16-11:24 local=0 name="value" type=T))
+      (locals)
+      (block @11:31-13:2 type=T
+        (tail
+          (local @12:5-12:10 type=T id=0))))
+    (fn @15:1-20:2 def=5 name="unwrap_or" ret=Int
+      (params
+        (param @15:14-15:32 local=0 name="value" type=Adt(1)<Int>)
+        (param @15:34-15:47 local=1 name="fallback" type=Int))
+      (locals
+        (local @17:22-17:27 id=2 name="inner" mutable=false type=Int))
+      (block @15:56-20:2 type=Int
+        (tail
+          (match @16:5-19:6 type=Int
+            (scrutinee
+              (local @16:11-16:16 type=Adt(1)<Int> id=0))
+            (arm @17:9-17:37
+              (pat-variant @17:9-17:28 type=Adt(1)<Int> def=2 variant=0
+                (pat-binding @17:22-17:27 type=Int local=2 name="inner"))
+              (local @17:32-17:37 type=Int id=2))
+            (arm @18:9-18:33
+              (pat-variant @18:9-18:21 type=Adt(1)<Int> def=3 variant=1)
+              (local @18:25-18:33 type=Int id=1))))))
+    (fn @22:1-26:2 def=6 name="main" ret=Int
+      (params)
+      (locals
+        (local @23:9-23:13 id=0 name="pair" mutable=false type=Adt(0)<Int, Bool>)
+        (local @24:9-24:14 id=1 name="value" mutable=false type=Int))
+      (block @22:18-26:2 type=Int
+        (let @23:5-23:48 local=0 name="pair" mutable=false type=Adt(0)<Int, Bool>
+          (struct-expr @23:16-23:47 type=Adt(0)<Int, Bool> def=0
+            (field-init @23:23-23:31 index=0 name="first"
+              (int @23:30-23:31 type=Int value=1))
+            (field-init @23:33-23:45 index=1 name="second"
+              (bool @23:41-23:45 type=Bool value=true))))
+        (let @24:5-24:38 local=1 name="value" mutable=false type=Int
+          (call @24:17-24:37 type=Int type-args="Int"
+            (callee
+              (item @24:17-24:25 type=fn(T) -> T def=4))
+            (args
+              (field @24:26-24:36 type=Int index=0 name="first"
+                (local @24:26-24:30 type=Adt(0)<Int, Bool> id=0)))))
+        (tail
+          (call @25:5-25:38 type=Int
+            (callee
+              (item @25:5-25:14 type=fn(Adt(1)<Int>, Int) -> Int def=5))
+            (args
+              (call @25:15-25:34 type=Adt(1)<Int> type-args="Int"
+                (callee
+                  (item @25:15-25:27 type=fn(T) -> Adt(1)<T> def=2))
+                (args
+                  (local @25:28-25:33 type=Int id=1)))
+              (int @25:36-25:37 type=Int value=0))))))))
+== defs ==
+0 Struct "Pair" module=0 @1:1-4:2
+1 Enum "Option" module=0 @6:1-9:2
+2 Variant "Some" parent=1 module=0 @7:5-7:12
+3 Variant "None" parent=1 module=0 @8:5-8:9
+4 Fn "identity" module=0 @11:1-13:2
+5 Fn "unwrap_or" module=0 @15:1-20:2
+6 Fn "main" module=0 @22:1-26:2
+
+== diagnostics ==
