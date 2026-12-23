@@ -206,10 +206,13 @@ impl Lowerer<'_> {
                 mutable: *mutable,
                 inner: Box::new(self.lower_type(inner)),
             },
-            Type::Adt(def) => match self.adt_map.get(def) {
+            Type::Adt { def, .. } => match self.adt_map.get(def) {
                 Some(adt) => MirType::Adt(*adt),
                 None => MirType::Error,
             },
+            // Monomorphization must have removed every parameter before MIR;
+            // reaching one here means an earlier error was already reported.
+            Type::Param(_) => MirType::Error,
             Type::Error => MirType::Error,
         }
     }
@@ -337,7 +340,7 @@ impl Lowerer<'_> {
                 let operand = read_operand(builder, source);
                 builder.assign(Place::local(dest), Rvalue::Use(operand), expr.span);
             }
-            HirExprKind::Item(def) => self.lower_item_value(builder, *def, dest, expr.span),
+            HirExprKind::Item { def, .. } => self.lower_item_value(builder, *def, dest, expr.span),
             HirExprKind::Tuple(elems) => {
                 if elems.is_empty() {
                     self.assign_const(builder, dest, ConstValue::Unit, expr.span);
@@ -380,9 +383,9 @@ impl Lowerer<'_> {
                 };
                 builder.assign(Place::local(dest), Rvalue::Use(operand), expr.span);
             }
-            HirExprKind::Call { callee, args } => {
+            HirExprKind::Call { callee, args, .. } => {
                 // A variant constructor called directly becomes an aggregate.
-                if let HirExprKind::Item(def) = &callee.kind
+                if let HirExprKind::Item { def, .. } = &callee.kind
                     && let DefKind::Variant(_) = self.hir.defs[def.0 as usize].kind
                     && let Some((adt, variant)) = self.variant_map.get(def).copied()
                 {

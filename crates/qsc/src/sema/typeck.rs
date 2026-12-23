@@ -233,7 +233,7 @@ impl Checker<'_> {
             });
         }
         self.end_type_params(saved);
-        self.def_types[def.0 as usize] = Type::Adt(def);
+        self.def_types[def.0 as usize] = Type::adt(def);
         self.struct_fields[def.0 as usize] = Some(fields.clone());
         self.items[self.module.0 as usize][item_index] = Some(HirItem::Struct(HirStruct {
             def,
@@ -264,9 +264,9 @@ impl Checker<'_> {
                 fields.push(self.resolve_type(field));
             }
             self.def_types[variant_def.0 as usize] = if fields.is_empty() {
-                Type::Adt(def)
+                Type::adt(def)
             } else {
-                Type::fn_type(fields.clone(), Type::Adt(def))
+                Type::fn_type(fields.clone(), Type::adt(def))
             };
             variants.push(HirVariant {
                 def: variant_def,
@@ -380,7 +380,7 @@ impl Checker<'_> {
                             .resolve_path(self.module, &path, PathMode::Type)
                         {
                             Ok(PathTarget::Def(def)) => match self.resolution.def(def).kind {
-                                DefKind::Struct | DefKind::Enum => Type::Adt(def),
+                                DefKind::Struct | DefKind::Enum => Type::adt(def),
                                 DefKind::TypeAlias => self.resolve_alias(def, ty.span),
                                 _ => {
                                     self.error("E0305", ty.span, "expected a type");
@@ -629,7 +629,7 @@ impl Checker<'_> {
             ExprKind::Field { base, field } => {
                 let base = self.check_expr(ctx, base);
                 let (index, name, ty) = match &base.ty {
-                    Type::Adt(def) => {
+                    Type::Adt { def, .. } => {
                         let fields = self.struct_fields[def.0 as usize].clone();
                         match fields {
                             Some(fields) => match fields.iter().find(|f| f.name == field.name) {
@@ -718,6 +718,7 @@ impl Checker<'_> {
                     HirExprKind::Call {
                         callee: Box::new(callee),
                         args,
+                        type_args: Vec::new(),
                     },
                     ty,
                     span,
@@ -883,7 +884,14 @@ impl Checker<'_> {
         {
             Ok(PathTarget::Def(def)) => {
                 let ty = self.def_types[def.0 as usize].clone();
-                self.expr(HirExprKind::Item(def), ty, span)
+                self.expr(
+                    HirExprKind::Item {
+                        def,
+                        args: Vec::new(),
+                    },
+                    ty,
+                    span,
+                )
             }
             Ok(PathTarget::Module(_)) => {
                 // Unreachable for `PathMode::Value`, kept for totality.
@@ -1024,7 +1032,7 @@ impl Checker<'_> {
                 def,
                 fields: hir_fields,
             },
-            Type::Adt(def),
+            Type::adt(def),
             span,
         )
     }
@@ -1263,7 +1271,7 @@ impl Checker<'_> {
             .iter()
             .position(|candidate| *candidate == variant)
             .unwrap_or(0) as u32;
-        self.coerce(expected, &Type::Adt(parent), span, "an enum pattern");
+        self.coerce(expected, &Type::adt(parent), span, "an enum pattern");
 
         let payload: Vec<Type> = match &self.def_types[variant.0 as usize] {
             Type::Fn { params, .. } => params.clone(),
@@ -1310,7 +1318,7 @@ impl Checker<'_> {
                 index,
                 args: hir_args,
             },
-            ty: Type::Adt(parent),
+            ty: Type::adt(parent),
             span,
         }
     }

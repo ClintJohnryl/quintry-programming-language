@@ -30,6 +30,32 @@ pub struct DefId(pub u32);
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
 pub struct LocalId(pub u32);
 
+/// Globally unique identifier of a generic parameter.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
+pub struct ParamId(pub u32);
+
+/// A reference to a generic parameter. Display uses the name; equality uses
+/// only the id (two declarations may both name a parameter `T`).
+#[derive(Clone, Debug)]
+pub struct ParamRef {
+    pub id: ParamId,
+    pub name: String,
+}
+
+impl PartialEq for ParamRef {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+impl Eq for ParamRef {}
+
+impl std::hash::Hash for ParamRef {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.id.hash(state);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
@@ -50,13 +76,26 @@ pub enum Type {
         mutable: bool,
         inner: Box<Type>,
     },
-    /// Nominal struct or enum type (non-generic in M3).
-    Adt(DefId),
+    /// Nominal struct or enum type applied to type arguments.
+    Adt {
+        def: DefId,
+        args: Vec<Type>,
+    },
+    /// A generic parameter; rigid inside the declaring item's body.
+    Param(ParamRef),
     /// Recovery type: unifies with everything without producing diagnostics.
     Error,
 }
 
 impl Type {
+    /// Nominal type with no arguments (or before arguments are known).
+    pub fn adt(def: DefId) -> Type {
+        Type::Adt {
+            def,
+            args: Vec::new(),
+        }
+    }
+
     pub fn is_error(&self) -> bool {
         matches!(self, Type::Error)
     }
@@ -65,6 +104,59 @@ impl Type {
         Type::Fn {
             params,
             ret: Box::new(ret),
+        }
+    }
+
+    /// Applies a type-parameter substitution. Deterministic and
+    /// non-mutating: generic declarations are never modified in place.
+    pub fn substitute(&self, subst: &std::collections::HashMap<ParamId, Type>) -> Type {
+        match self {
+            Type::Param(param) => match subst.get(&param.id) {
+                Some(replacement) => replacement.clone(),
+                None => self.clone(),
+            },
+            Type::Tuple(elems) => {
+                Type::Tuple(elems.iter().map(|elem| elem.substitute(subst)).collect())
+            }
+            Type::Fn { params, ret } => Type::Fn {
+                params: params.iter().map(|param| param.substitute(subst)).collect(),
+                ret: Box::new(ret.substitute(subst)),
+            },
+            Type::Ref { mutable, inner } => Type::Ref {
+                mutable: *mutable,
+                inner: Box::new(inner.substitute(subst)),
+            },
+            Type::Adt { def, args } => Type::Adt {
+                def: *def,
+                args: args.iter().map(|arg| arg.substitute(subst)).collect(),
+            },
+            other => other.clone(),
+        }
+    }
+
+    pub fn contains_param(&self, id: ParamId) -> bool {
+        match self {
+            Type::Param(param) => param.id == id,
+            Type::Tuple(elems) => elems.iter().any(|elem| elem.contains_param(id)),
+            Type::Fn { params, ret } => {
+                params.iter().any(|param| param.contains_param(id)) || ret.contains_param(id)
+            }
+            Type::Ref { inner, .. } => inner.contains_param(id),
+            Type::Adt { args, .. } => args.iter().any(|arg| arg.contains_param(id)),
+            _ => false,
+        }
+    }
+
+    pub fn has_params(&self) -> bool {
+        match self {
+            Type::Param(_) => true,
+            Type::Tuple(elems) => elems.iter().any(Type::has_params),
+            Type::Fn { params, ret } => {
+                params.iter().any(Type::has_params) || ret.has_params()
+            }
+            Type::Ref { inner, .. } => inner.has_params(),
+            Type::Adt { args, .. } => args.iter().any(Type::has_params),
+            _ => false,
         }
     }
 }
@@ -104,7 +196,21 @@ impl fmt::Display for Type {
                     write!(f, "&{inner}")
                 }
             }
-            Type::Adt(def) => write!(f, "Adt({})", def.0),
+            Type::Adt { def, args } => {
+                write!(f, "Adt({})", def.0)?;
+                if !args.is_empty() {
+                    f.write_str("<")?;
+                    for (index, arg) in args.iter().enumerate() {
+                        if index > 0 {
+                            f.write_str(", ")?;
+                        }
+                        write!(f, "{arg}")?;
+                    }
+                    f.write_str(">")?;
+                }
+                Ok(())
+            }
+            Type::Param(param) => f.write_str(&param.name),
             Type::Error => f.write_str("<error>"),
         }
     }
@@ -334,7 +440,12 @@ pub enum HirExprKind {
     Bool(bool),
     Str(String),
     Local(LocalId),
-    Item(DefId),
+    Item {
+        def: DefId,
+        /// Explicit or inferred instantiation arguments (empty for
+        /// non-generic items).
+        args: Vec<Type>,
+    },
     Tuple(Vec<HirExpr>),
     Struct {
         def: DefId,
@@ -348,6 +459,9 @@ pub enum HirExprKind {
     Call {
         callee: Box<HirExpr>,
         args: Vec<HirExpr>,
+        /// Instantiation of a generic callee, inferred from the arguments or
+        /// given explicitly. Empty for non-generic callees.
+        type_args: Vec<Type>,
     },
     Block(HirBlock),
     If {
@@ -699,10 +813,18 @@ fn write_expr(p: &mut Printer, expr: &HirExpr, depth: usize) {
             p.field_raw("id", id.0);
             p.close();
         }
-        Item(def) => {
+        Item { def, args } => {
             p.open(depth, "item", Some(expr.span));
             p.field_type("type", &expr.ty);
             p.field_raw("def", def.0);
+            if !args.is_empty() {
+                let rendered = args
+                    .iter()
+                    .map(|arg| arg.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                p.field_str("args", &rendered);
+            }
             p.close();
         }
         Tuple(elems) => {
@@ -734,9 +856,17 @@ fn write_expr(p: &mut Printer, expr: &HirExpr, depth: usize) {
             write_expr(p, base, depth + 1);
             p.close();
         }
-        Call { callee, args } => {
+        Call { callee, args, type_args } => {
             p.open(depth, "call", Some(expr.span));
             p.field_type("type", &expr.ty);
+            if !type_args.is_empty() {
+                let rendered = type_args
+                    .iter()
+                    .map(|arg| arg.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                p.field_str("type-args", &rendered);
+            }
             p.open(depth + 1, "callee", None);
             write_expr(p, callee, depth + 2);
             p.close();
@@ -910,5 +1040,74 @@ fn write_pattern(p: &mut Printer, pattern: &HirPattern, depth: usize) {
             p.field_type("type", &pattern.ty);
             p.close();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn param(id: u32, name: &str) -> ParamRef {
+        ParamRef {
+            id: ParamId(id),
+            name: name.to_string(),
+        }
+    }
+
+    #[test]
+    fn substitute_param_in_nested_types() {
+        let ty = Type::fn_type(
+            vec![
+                Type::Param(param(0, "T")),
+                Type::Tuple(vec![Type::Param(param(1, "U"))]),
+            ],
+            Type::Adt {
+                def: DefId(3),
+                args: vec![Type::Param(param(0, "T"))],
+            },
+        );
+        let mut subst = HashMap::new();
+        subst.insert(ParamId(0), Type::Int);
+        subst.insert(ParamId(1), Type::Bool);
+        let result = ty.substitute(&subst);
+        assert_eq!(
+            result,
+            Type::fn_type(
+                vec![Type::Int, Type::Tuple(vec![Type::Bool])],
+                Type::Adt {
+                    def: DefId(3),
+                    args: vec![Type::Int],
+                },
+            )
+        );
+    }
+
+    #[test]
+    fn substitute_leaves_unbound_params() {
+        let ty = Type::Tuple(vec![Type::Param(param(7, "V"))]);
+        let result = ty.substitute(&HashMap::new());
+        assert_eq!(result, ty);
+    }
+
+    #[test]
+    fn param_equality_uses_ids_not_names() {
+        assert_eq!(param(0, "T"), param(0, "Other"));
+        assert_ne!(param(0, "T"), param(1, "T"));
+    }
+
+    #[test]
+    fn contains_param_is_structural() {
+        let ty = Type::Adt {
+            def: DefId(1),
+            args: vec![Type::Ref {
+                mutable: false,
+                inner: Box::new(Type::Param(param(4, "A"))),
+            }],
+        };
+        assert!(ty.contains_param(ParamId(4)));
+        assert!(!ty.contains_param(ParamId(5)));
+        assert!(ty.has_params());
+        assert!(!Type::Int.has_params());
     }
 }
