@@ -9,6 +9,7 @@ path = "src/main.rs"
 
 [dependencies]
 unicode-ident = "1"
+qpt = { path = "../qpt" }
 cranelift-codegen = "0.139"
 cranelift-frontend = "0.139"
 cranelift-jit = "0.139"

@@ -343,11 +343,15 @@ impl Checker<'_> {
         self.warning(
             "W0301",
             span,
-            "theorem declarations are not checked yet (QPT is a later milestone)",
+            "theorem is UNPROVEN: the current proof syntax cannot express a QPT proof term",
         );
         let name = self.resolution.def(def).name.clone();
-        self.items[self.module.0 as usize][item_index] =
-            Some(HirItem::Theorem(HirTheorem { def, name, span }));
+        self.items[self.module.0 as usize][item_index] = Some(HirItem::Theorem(HirTheorem {
+            def,
+            name,
+            status: qpt::VerificationStatus::Unproven,
+            span,
+        }));
     }
 
     // -- type resolution -------------------------------------------------------

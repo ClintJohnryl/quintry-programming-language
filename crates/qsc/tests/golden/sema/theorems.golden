@@ -1,0 +1,9 @@
+== hir ==
+(program
+  (module id=0 name="main" path="main.q"
+    (theorem @1:1-3:2 def=0 name="refl" status="UNPROVEN")))
+== defs ==
+0 Theorem "refl" module=0 @1:1-3:2
+
+== diagnostics ==
+W0301 warning: theorem is UNPROVEN: the current proof syntax cannot express a QPT proof term at main.q:1:1-3:2

@@ -318,6 +318,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "qpt"
+version = "0.1.0"
+
+[[package]]
 name = "qsc"
 version = "0.1.0"
 dependencies = [
@@ -326,6 +330,7 @@ dependencies = [
  "cranelift-jit",
  "cranelift-module",
  "cranelift-native",
+ "qpt",
  "unicode-ident",
 ]
 

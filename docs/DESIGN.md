@@ -336,3 +336,17 @@ purposes. Parent loans are suspended while a child is live and restored when
 it expires; accesses through a dereference are resolved the same way. Places
 with unresolvable provenance fall back to a conservative "unknown" target that
 conflicts with everything.
+
+## 15. QPT trusted kernel (M9, implemented)
+
+QPT is a separate verification layer, not part of the host type system. The
+trusted kernel lives in the dependency-free `qpt` crate: propositions
+(`⊤ ⊥ ∧ ∨ →`), explicit proof terms, contexts addressed by de Bruijn index,
+and a bidirectional checker (`check`/`infer`) with an explicit recursion limit.
+The kernel is the only authority on proof validity; it has no dependencies and
+no `unsafe`.
+
+The compiler constructs obligations and records outcomes in HIR
+(`HirTheorem::status` ∈ `VERIFIED`/`INVALID`/`UNPROVEN`). No proof-term surface
+syntax exists yet, so theorems are `UNPROVEN` (`W0301`) - never `INVALID`. QRE
+will explain kernel results but cannot authorize them. See `docs/QPT.md`.

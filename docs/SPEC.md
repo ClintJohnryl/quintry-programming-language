@@ -385,3 +385,13 @@ The verifier checks.
 The reasoning engine explains.
 
 The human remains in control.
+
+---
+
+# Implementation status
+
+- **M9:** the QPT trusted kernel is implemented as the dependency-free `qpt`
+  crate (intuitionistic natural deduction over `⊤ ⊥ ∧ ∨ →` with explicit proof
+  terms and a bidirectional checker). The theorem/proof surface syntax is
+  still provisional, so theorem declarations are reported as `UNPROVEN`.
+  See `docs/QPT.md`.

@@ -396,6 +396,9 @@ pub struct HirTypeAlias {
 pub struct HirTheorem {
     pub def: DefId,
     pub name: String,
+    /// Verification status; no proof-term surface syntax exists yet, so
+    /// theorems are `UNPROVEN` (never `INVALID`).
+    pub status: qpt::VerificationStatus,
     pub span: Span,
 }
 
@@ -782,6 +785,7 @@ fn write_theorem(p: &mut Printer, item: &HirTheorem, depth: usize) {
     p.open(depth, "theorem", Some(item.span));
     p.field_raw("def", item.def.0);
     p.field_str("name", &item.name);
+    p.field_str("status", item.status.as_str());
     p.close();
 }
 
