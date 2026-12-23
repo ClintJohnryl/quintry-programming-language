@@ -1,0 +1,43 @@
+== hir ==
+(program
+  (module id=0 name="main" path="main.q"
+    (enum @1:1-4:2 def=0 name="Color"
+      (variant @2:5-2:8 def=1 name="Red")
+      (variant @3:5-3:10 def=2 name="Green"))
+    (fn @6:1-10:2 def=3 name="missing" ret=Int
+      (params
+        (param @6:12-6:24 local=0 name="color" type=Adt(0)))
+      (locals)
+      (block @6:33-10:2 type=Int
+        (tail
+          (match @7:5-9:6 type=Int
+            (scrutinee
+              (local @7:11-7:16 type=Adt(0) id=0))
+            (arm @8:9-8:24
+              (pat-variant @8:9-8:19 type=Adt(0) def=1 variant=0)
+              (int @8:23-8:24 type=Int value=1))))))
+    (fn @12:1-17:2 def=4 name="unreachable" ret=Int
+      (params
+        (param @12:16-12:22 local=0 name="x" type=Int))
+      (locals)
+      (block @12:31-17:2 type=Int
+        (tail
+          (match @13:5-16:6 type=Int
+            (scrutinee
+              (local @13:11-13:12 type=Int id=0))
+            (arm @14:9-14:15
+              (pat-wildcard @14:9-14:10 type=Int)
+              (int @14:14-14:15 type=Int value=0))
+            (arm @15:9-15:15
+              (pat-int @15:9-15:10 type=Int value=1)
+              (int @15:14-15:15 type=Int value=2))))))))
+== defs ==
+0 Enum "Color" module=0 @1:1-4:2
+1 Variant "Red" parent=0 module=0 @2:5-2:8
+2 Variant "Green" parent=0 module=0 @3:5-3:10
+3 Fn "missing" module=0 @6:1-10:2
+4 Fn "unreachable" module=0 @12:1-17:2
+
+== diagnostics ==
+E0601 error: non-exhaustive `match`: pattern `Color::Green` is not covered at main.q:7:5-9:6
+W0601 warning: unreachable pattern at main.q:15:9-15:10

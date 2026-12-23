@@ -175,37 +175,84 @@ impl Validator<'_> {
             return None;
         };
         let mut ty = local.ty.clone();
+        // Set by a `Downcast` on an enum; consumed by the following `Field`.
+        let mut downcast: Option<u32> = None;
         for projection in &place.projection {
-            let Projection::Field(index) = projection;
-            let next = match &ty {
-                MirType::Tuple(elems) => elems.get(*index as usize).cloned(),
-                MirType::Adt(adt) => {
-                    if adt.0 as usize >= self.program.adts.len() {
-                        self.error(None, format!("unknown ADT id {}", adt.0));
+            match projection {
+                Projection::Downcast(variant) => match &ty {
+                    MirType::Adt(adt) => {
+                        if adt.0 as usize >= self.program.adts.len() {
+                            self.error(None, format!("unknown ADT id {}", adt.0));
+                            return None;
+                        }
+                        let info = &self.program.adts[adt.0 as usize];
+                        if info.kind != AdtKind::Enum {
+                            let name = info.name.clone();
+                            self.error(None, format!("downcast on non-enum `{name}`"));
+                            return None;
+                        }
+                        if *variant as usize >= info.variants.len() {
+                            self.error(None, format!("unknown variant index {variant}"));
+                            return None;
+                        }
+                        downcast = Some(*variant);
+                    }
+                    MirType::Error => return None,
+                    other => {
+                        let rendered = self.program.type_text(other);
+                        self.error(None, format!("downcast on non-enum `{rendered}`"));
                         return None;
                     }
-                    let info = &self.program.adts[adt.0 as usize];
-                    match info.kind {
-                        AdtKind::Struct => info.fields.get(*index as usize).cloned(),
-                        AdtKind::Enum => {
-                            let name = info.name.clone();
-                            self.error(None, format!("cannot project a field from enum `{name}`"));
+                },
+                Projection::Field(index) => {
+                    let next = match &ty {
+                        MirType::Tuple(elems) => {
+                            downcast = None;
+                            elems.get(*index as usize).cloned()
+                        }
+                        MirType::Adt(adt) => {
+                            if adt.0 as usize >= self.program.adts.len() {
+                                self.error(None, format!("unknown ADT id {}", adt.0));
+                                return None;
+                            }
+                            let info = &self.program.adts[adt.0 as usize];
+                            match info.kind {
+                                AdtKind::Struct => {
+                                    downcast = None;
+                                    info.fields.get(*index as usize).cloned()
+                                }
+                                AdtKind::Enum => match downcast {
+                                    Some(variant) => info.variants[variant as usize]
+                                        .fields
+                                        .get(*index as usize)
+                                        .cloned(),
+                                    None => {
+                                        let name = info.name.clone();
+                                        self.error(
+                                            None,
+                                            format!(
+                                                "cannot project a field from enum `{name}` without a downcast"
+                                            ),
+                                        );
+                                        return None;
+                                    }
+                                },
+                            }
+                        }
+                        MirType::Error => return None,
+                        other => {
+                            let rendered = self.program.type_text(other);
+                            self.error(None, format!("type `{rendered}` has no fields"));
+                            return None;
+                        }
+                    };
+                    match next {
+                        Some(next) => ty = next,
+                        None => {
+                            self.error(None, format!("field index {index} is out of bounds"));
                             return None;
                         }
                     }
-                }
-                MirType::Error => return None,
-                other => {
-                    let rendered = self.program.type_text(other);
-                    self.error(None, format!("type `{rendered}` has no fields"));
-                    return None;
-                }
-            };
-            match next {
-                Some(next) => ty = next,
-                None => {
-                    self.error(None, format!("field index {index} is out of bounds"));
-                    return None;
                 }
             }
         }
@@ -435,6 +482,30 @@ impl Validator<'_> {
                     }
                 }
             }
+            Rvalue::Discriminant(place) => {
+                let place_ty = self.place_type(function, place);
+                match &place_ty {
+                    Some(MirType::Adt(adt)) => {
+                        let is_enum = self
+                            .program
+                            .adts
+                            .get(adt.0 as usize)
+                            .is_some_and(|info| info.kind == AdtKind::Enum);
+                        if !is_enum {
+                            self.error(Some(span), "`discriminant` requires an enum place");
+                        }
+                    }
+                    Some(MirType::Error) | None => {}
+                    Some(other) => {
+                        let text = self.program.type_text(other);
+                        self.error(
+                            Some(span),
+                            format!("`discriminant` requires an enum place, found `{text}`"),
+                        );
+                    }
+                }
+                self.expect_type(span, dest_ty, Some(MirType::Int), "discriminant");
+            }
             Rvalue::Call { callee, args } => {
                 let callee_ty = self.operand_type(function, callee);
                 match callee_ty {
@@ -524,6 +595,7 @@ impl Validator<'_> {
                 self.expect_type(span, Some(MirType::Bool), cond_ty, "branch condition");
             }
             TerminatorKind::Unreachable => {}
+            TerminatorKind::Trap => {}
         }
     }
 
@@ -561,6 +633,7 @@ impl Validator<'_> {
                         "reachable block ends in `unreachable`",
                     );
                 }
+                TerminatorKind::Trap => {}
             }
         }
     }

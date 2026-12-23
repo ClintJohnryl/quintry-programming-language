@@ -3,12 +3,37 @@ fn 0 main() -> Int {
     let _0: Int;
     let _1: Int; // x
     let _2: &Int; // r
+    let _3: Int;
+    let _4: Bool;
 
     block 0 {
         _1 = const 1;
+        _3 = copy _1;
+        _4 = copy _3 == const 0;
+        branch move _4 -> [block 2, block 3];
+    }
+
+    block 1 {
         return move _0;
+    }
+
+    block 2 {
+        _0 = const 1;
+        goto -> block 1;
+    }
+
+    block 3 {
+        goto -> block 4;
+    }
+
+    block 4 {
+        _0 = const 2;
+        goto -> block 1;
+    }
+
+    block 5 {
+        trap;
     }
 }
 == diagnostics ==
-E0310 error: `match` expressions are not supported yet (planned for M6) at main.q:4:5-7:6
 E0410 error: references are not supported by the interpreter yet (borrow checking is a later milestone) at main.q:3:13-3:15

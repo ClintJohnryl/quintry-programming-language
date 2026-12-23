@@ -15,7 +15,8 @@ use crate::ast::{BinaryOp, UnaryOp};
 use crate::diag::Span;
 use crate::hir::LocalId as HirLocalIdAlias;
 use crate::hir::{
-    DefKind, HirBlock, HirConst, HirExpr, HirExprKind, HirFn, HirItem, HirProgram, HirStmt,
+    DefKind, HirBlock, HirConst, HirExpr, HirExprKind, HirFn, HirItem, HirMatchArm, HirPattern,
+    HirPatternKind, HirProgram, HirStmt,
 };
 use crate::sema::SemaDiagnostic;
 
@@ -433,6 +434,9 @@ impl Lowerer<'_> {
             HirExprKind::While { cond, body } => {
                 self.lower_while(builder, dest, cond, body, expr.span)
             }
+            HirExprKind::Match { scrutinee, arms } => {
+                self.lower_match(builder, dest, scrutinee, arms, expr.span)
+            }
             HirExprKind::Return(value) => {
                 let operand = match value {
                     Some(value) => {
@@ -663,6 +667,184 @@ impl Lowerer<'_> {
         }
     }
 
+    fn lower_match(
+        &mut self,
+        builder: &mut FnBuilder,
+        dest: LocalId,
+        scrutinee: &HirExpr,
+        arms: &[HirMatchArm],
+        span: Span,
+    ) {
+        let scrutinee_local = self.lower_expr(builder, scrutinee);
+        let join = builder.new_block();
+
+        for arm in arms {
+            let arm_block = builder.new_block();
+            let next_arm = builder.new_block();
+            self.test_pattern(
+                builder,
+                &arm.pattern,
+                Place::local(scrutinee_local),
+                arm_block,
+                next_arm,
+            );
+            builder.switch_to(arm_block);
+            builder.unreachable = false;
+            self.lower_into(builder, &arm.body, dest);
+            if !builder.unreachable {
+                builder.terminate(TerminatorKind::Goto(join), arm.span);
+            }
+            builder.switch_to(next_arm);
+            builder.unreachable = false;
+        }
+
+        // Exhaustiveness was checked, so this fallback is unreachable at
+        // runtime; `Trap` keeps the CFG total without pretending it cannot be
+        // entered structurally.
+        builder.terminate(TerminatorKind::Trap, span);
+        builder.switch_to(join);
+        builder.unreachable = false;
+    }
+
+    fn push_temp(&self, builder: &mut FnBuilder, ty: MirType, span: Span) -> LocalId {
+        builder.push_local("", ty, false, span)
+    }
+
+    /// Lowers one pattern's tests in the current block: on success control
+    /// jumps to `success`, on failure to `fail`.
+    fn test_pattern(
+        &mut self,
+        builder: &mut FnBuilder,
+        pattern: &HirPattern,
+        place: Place,
+        success: BlockId,
+        fail: BlockId,
+    ) {
+        match &pattern.kind {
+            HirPatternKind::Wildcard | HirPatternKind::Error => {
+                builder.terminate(TerminatorKind::Goto(success), pattern.span);
+            }
+            HirPatternKind::Binding { local, name } => {
+                let ty = self.lower_type(&pattern.ty);
+                let mir_local = builder.push_local(name, ty.clone(), false, pattern.span);
+                builder.local_map.insert(*local, mir_local);
+                let operand = place_operand(&place, &ty);
+                builder.assign(Place::local(mir_local), Rvalue::Use(operand), pattern.span);
+                builder.terminate(TerminatorKind::Goto(success), pattern.span);
+            }
+            HirPatternKind::Int(value) => {
+                self.test_condition(
+                    builder,
+                    place,
+                    self.lower_type(&pattern.ty),
+                    ConstValue::Int(*value),
+                    pattern.span,
+                    (success, fail),
+                );
+            }
+            HirPatternKind::Bool(value) => {
+                self.test_condition(
+                    builder,
+                    place,
+                    self.lower_type(&pattern.ty),
+                    ConstValue::Bool(*value),
+                    pattern.span,
+                    (success, fail),
+                );
+            }
+            HirPatternKind::Variant { index, args, .. } => {
+                let tag = self.push_temp(builder, MirType::Int, pattern.span);
+                builder.assign(
+                    Place::local(tag),
+                    Rvalue::Discriminant(place.clone()),
+                    pattern.span,
+                );
+                let payload_block = builder.new_block();
+                self.test_condition(
+                    builder,
+                    Place::local(tag),
+                    MirType::Int,
+                    ConstValue::Int(i64::from(*index)),
+                    pattern.span,
+                    (payload_block, fail),
+                );
+                builder.switch_to(payload_block);
+                builder.unreachable = false;
+                let entries: Vec<(&HirPattern, Place)> = args
+                    .iter()
+                    .enumerate()
+                    .map(|(field, arg)| {
+                        let mut projected = place.clone();
+                        projected.projection.push(Projection::Downcast(*index));
+                        projected.projection.push(Projection::Field(field as u32));
+                        (arg, projected)
+                    })
+                    .collect();
+                self.test_patterns(builder, &entries, success, fail, pattern.span);
+            }
+            HirPatternKind::Tuple(items) => {
+                let entries: Vec<(&HirPattern, Place)> = items
+                    .iter()
+                    .enumerate()
+                    .map(|(field, item)| {
+                        let mut projected = place.clone();
+                        projected.projection.push(Projection::Field(field as u32));
+                        (item, projected)
+                    })
+                    .collect();
+                self.test_patterns(builder, &entries, success, fail, pattern.span);
+            }
+        }
+    }
+
+    fn test_patterns(
+        &mut self,
+        builder: &mut FnBuilder,
+        patterns: &[(&HirPattern, Place)],
+        success: BlockId,
+        fail: BlockId,
+        span: Span,
+    ) {
+        match patterns.split_first() {
+            None => builder.terminate(TerminatorKind::Goto(success), span),
+            Some(((pattern, place), rest)) => {
+                let rest_block = builder.new_block();
+                self.test_pattern(builder, pattern, place.clone(), rest_block, fail);
+                builder.switch_to(rest_block);
+                builder.unreachable = false;
+                self.test_patterns(builder, rest, success, fail, span);
+            }
+        }
+    }
+
+    fn test_condition(
+        &mut self,
+        builder: &mut FnBuilder,
+        place: Place,
+        ty: MirType,
+        constant: ConstValue,
+        span: Span,
+        targets: (BlockId, BlockId),
+    ) {
+        let (success, fail) = targets;
+        let left = place_operand(&place, &ty);
+        let right = Operand::Const(constant);
+        let cond = self.push_temp(builder, MirType::Bool, span);
+        builder.assign(
+            Place::local(cond),
+            Rvalue::Binary(BinOp::Eq, left, right),
+            span,
+        );
+        builder.terminate(
+            TerminatorKind::Branch {
+                cond: Operand::Move(Place::local(cond)),
+                then_block: success,
+                else_block: fail,
+            },
+            span,
+        );
+    }
+
     fn assign_const(&self, builder: &mut FnBuilder, dest: LocalId, value: ConstValue, span: Span) {
         builder.assign(Place::local(dest), Rvalue::Use(Operand::Const(value)), span);
     }
@@ -690,6 +872,14 @@ fn is_copy(ty: &MirType) -> bool {
             | MirType::Fn { .. }
             | MirType::Error
     )
+}
+
+fn place_operand(place: &Place, ty: &MirType) -> Operand {
+    if is_copy(ty) {
+        Operand::Copy(place.clone())
+    } else {
+        Operand::Move(place.clone())
+    }
 }
 
 fn bin_op(op: BinaryOp) -> BinOp {

@@ -359,6 +359,10 @@ pub enum HirExprKind {
         cond: Box<HirExpr>,
         body: HirBlock,
     },
+    Match {
+        scrutinee: Box<HirExpr>,
+        arms: Vec<HirMatchArm>,
+    },
     Return(Option<Box<HirExpr>>),
     Break,
     Continue,
@@ -381,6 +385,41 @@ pub struct HirFieldInit {
     pub name: String,
     pub value: HirExpr,
     pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct HirMatchArm {
+    pub pattern: HirPattern,
+    pub body: HirExpr,
+    pub span: Span,
+}
+
+/// A resolved pattern. Bindings occupy [`LocalId`]s of the enclosing function.
+#[derive(Clone, Debug)]
+pub struct HirPattern {
+    pub kind: HirPatternKind,
+    pub ty: Type,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub enum HirPatternKind {
+    Wildcard,
+    Binding {
+        local: LocalId,
+        name: String,
+    },
+    Int(i64),
+    Bool(bool),
+    Variant {
+        def: DefId,
+        /// Variant index within the enum.
+        index: u32,
+        args: Vec<HirPattern>,
+    },
+    Tuple(Vec<HirPattern>),
+    /// Recovery node produced after a semantic error.
+    Error,
 }
 
 // ---------------------------------------------------------------------------
@@ -738,6 +777,20 @@ fn write_expr(p: &mut Printer, expr: &HirExpr, depth: usize) {
             write_block(p, body, depth + 1);
             p.close();
         }
+        Match { scrutinee, arms } => {
+            p.open(depth, "match", Some(expr.span));
+            p.field_type("type", &expr.ty);
+            p.open(depth + 1, "scrutinee", None);
+            write_expr(p, scrutinee, depth + 2);
+            p.close();
+            for arm in arms {
+                p.open(depth + 1, "arm", Some(arm.span));
+                write_pattern(p, &arm.pattern, depth + 2);
+                write_expr(p, &arm.body, depth + 2);
+                p.close();
+            }
+            p.close();
+        }
         Return(value) => {
             p.open(depth, "return", Some(expr.span));
             p.field_type("type", &expr.ty);
@@ -805,5 +858,57 @@ fn binary_op_str(op: crate::ast::BinaryOp) -> &'static str {
         Mul => "*",
         Div => "/",
         Rem => "%",
+    }
+}
+
+fn write_pattern(p: &mut Printer, pattern: &HirPattern, depth: usize) {
+    match &pattern.kind {
+        HirPatternKind::Wildcard => {
+            p.open(depth, "pat-wildcard", Some(pattern.span));
+            p.field_type("type", &pattern.ty);
+            p.close();
+        }
+        HirPatternKind::Binding { local, name } => {
+            p.open(depth, "pat-binding", Some(pattern.span));
+            p.field_type("type", &pattern.ty);
+            p.field_raw("local", local.0);
+            p.field_str("name", name);
+            p.close();
+        }
+        HirPatternKind::Int(value) => {
+            p.open(depth, "pat-int", Some(pattern.span));
+            p.field_type("type", &pattern.ty);
+            p.field_raw("value", value);
+            p.close();
+        }
+        HirPatternKind::Bool(value) => {
+            p.open(depth, "pat-bool", Some(pattern.span));
+            p.field_type("type", &pattern.ty);
+            p.field_raw("value", value);
+            p.close();
+        }
+        HirPatternKind::Variant { def, index, args } => {
+            p.open(depth, "pat-variant", Some(pattern.span));
+            p.field_type("type", &pattern.ty);
+            p.field_raw("def", def.0);
+            p.field_raw("variant", index);
+            for arg in args {
+                write_pattern(p, arg, depth + 1);
+            }
+            p.close();
+        }
+        HirPatternKind::Tuple(items) => {
+            p.open(depth, "pat-tuple", Some(pattern.span));
+            p.field_type("type", &pattern.ty);
+            for item in items {
+                write_pattern(p, item, depth + 1);
+            }
+            p.close();
+        }
+        HirPatternKind::Error => {
+            p.open(depth, "pat-error", Some(pattern.span));
+            p.field_type("type", &pattern.ty);
+            p.close();
+        }
     }
 }

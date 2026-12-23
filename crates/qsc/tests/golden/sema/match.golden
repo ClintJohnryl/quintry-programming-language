@@ -1,0 +1,47 @@
+== hir ==
+(program
+  (module id=0 name="main" path="main.q"
+    (enum @1:1-4:2 def=0 name="Option"
+      (variant @2:5-2:14 def=1 name="Some" field=Int)
+      (variant @3:5-3:9 def=2 name="None"))
+    (fn @6:1-11:2 def=3 name="unwrap_or" ret=Int
+      (params
+        (param @6:14-6:27 local=0 name="value" type=Adt(0))
+        (param @6:29-6:42 local=1 name="fallback" type=Int))
+      (locals
+        (local @8:22-8:27 id=2 name="inner" mutable=false type=Int))
+      (block @6:51-11:2 type=Int
+        (tail
+          (match @7:5-10:6 type=Int
+            (scrutinee
+              (local @7:11-7:16 type=Adt(0) id=0))
+            (arm @8:9-8:37
+              (pat-variant @8:9-8:28 type=Adt(0) def=1 variant=0
+                (pat-binding @8:22-8:27 type=Int local=2 name="inner"))
+              (local @8:32-8:37 type=Int id=2))
+            (arm @9:9-9:33
+              (pat-variant @9:9-9:21 type=Adt(0) def=2 variant=1)
+              (local @9:25-9:33 type=Int id=1))))))
+    (fn @13:1-15:2 def=4 name="main" ret=Int
+      (params)
+      (locals)
+      (block @13:18-15:2 type=Int
+        (tail
+          (call @14:5-14:34 type=Int
+            (callee
+              (item @14:5-14:14 type=fn(Adt(0), Int) -> Int def=3))
+            (args
+              (call @14:15-14:30 type=Adt(0)
+                (callee
+                  (item @14:15-14:27 type=fn(Int) -> Adt(0) def=1))
+                (args
+                  (int @14:28-14:29 type=Int value=3)))
+              (int @14:32-14:33 type=Int value=0))))))))
+== defs ==
+0 Enum "Option" module=0 @1:1-4:2
+1 Variant "Some" parent=0 module=0 @2:5-2:14
+2 Variant "None" parent=0 module=0 @3:5-3:9
+3 Fn "unwrap_or" module=0 @6:1-11:2
+4 Fn "main" module=0 @13:1-15:2
+
+== diagnostics ==

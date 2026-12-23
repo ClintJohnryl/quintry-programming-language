@@ -717,6 +717,12 @@ impl Translation<'_, '_, '_> {
                     "aggregate values are not supported by the Cranelift backend yet",
                 );
             }
+            Rvalue::Discriminant(_) => {
+                self.error(
+                    span,
+                    "`discriminant` is not supported by the Cranelift backend yet (aggregate values are not supported)",
+                );
+            }
             Rvalue::Call { callee, args } => self.translate_call(place, callee, args, span),
         }
     }
@@ -752,6 +758,9 @@ impl Translation<'_, '_, '_> {
             }
             TerminatorKind::Unreachable => {
                 self.builder.ins().trap(TrapCode::unwrap_user(1));
+            }
+            TerminatorKind::Trap => {
+                self.builder.ins().trap(TrapCode::unwrap_user(2));
             }
         }
     }
@@ -1214,6 +1223,18 @@ mod tests {
             let source = format!("fn main() -> Int {{ {expr} }}");
             assert_agree(&source);
         }
+    }
+
+    #[test]
+    fn match_agrees() {
+        assert_agree(
+            "fn pick(x: Int) -> Int { match x { 0 => 10, 1 => 20, _ => 30 } } \
+             fn main() -> Int { pick(1) + pick(5) }",
+        );
+        assert_agree(
+            "fn pick(b: Bool) -> Int { match b { true => 1, false => 2 } } \
+             fn main() -> Int { pick(true) * 10 + pick(false) }",
+        );
     }
 
     #[test]

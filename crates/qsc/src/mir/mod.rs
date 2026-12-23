@@ -162,7 +162,13 @@ pub enum TerminatorKind {
         then_block: BlockId,
         else_block: BlockId,
     },
+    /// Structural dead end. The validator rejects it when statically
+    /// reachable (it usually means lowering left a hole).
     Unreachable,
+    /// Intentional defensive failure (for example the impossible fallback of
+    /// an exhaustive `match`). Statically reachable is fine; execution would
+    /// be a runtime error.
+    Trap,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -191,6 +197,9 @@ impl Place {
 pub enum Projection {
     /// Tuple element or struct field.
     Field(u32),
+    /// Enum variant downcast: must precede projections into that variant's
+    /// payload. Does not change the nominal type.
+    Downcast(u32),
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -215,7 +224,12 @@ pub enum Rvalue {
     Binary(BinOp, Operand, Operand),
     Unary(UnOp, Operand),
     Aggregate(AggregateKind, Vec<Operand>),
-    Call { callee: Operand, args: Vec<Operand> },
+    Call {
+        callee: Operand,
+        args: Vec<Operand>,
+    },
+    /// Variant index of an enum place, as `Int`.
+    Discriminant(Place),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -409,6 +423,9 @@ impl MirProgram {
                 Projection::Field(index) => {
                     let _ = write!(out, ".{index}");
                 }
+                Projection::Downcast(index) => {
+                    let _ = write!(out, "#{index}");
+                }
             }
         }
         out
@@ -471,6 +488,9 @@ impl MirProgram {
                             .join(", ");
                         format!("call {}({args})", self.operand_text(callee))
                     }
+                    Rvalue::Discriminant(place) => {
+                        format!("discriminant {}", self.place_text(place))
+                    }
                 };
                 format!("{} = {value};", self.place_text(place))
             }
@@ -495,6 +515,7 @@ impl MirProgram {
                 else_block.0
             ),
             TerminatorKind::Unreachable => "unreachable;".into(),
+            TerminatorKind::Trap => "trap;".into(),
         }
     }
 }

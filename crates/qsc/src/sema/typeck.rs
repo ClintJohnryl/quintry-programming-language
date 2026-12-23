@@ -34,11 +34,13 @@ use crate::ast::{self, BinaryOp, ExprKind, Item, UnaryOp};
 use crate::diag::{Diag, LineIndex, Span};
 use crate::hir::{
     DefId, DefInfo, DefKind, HirBlock, HirConst, HirEnum, HirExpr, HirExprKind, HirField,
-    HirFieldInit, HirFn, HirItem, HirLet, HirModule, HirParam, HirProgram, HirStmt, HirStruct,
-    HirTheorem, HirTypeAlias, HirVariant, LocalId, LocalInfo, ModuleId, Type,
+    HirFieldInit, HirFn, HirItem, HirLet, HirMatchArm, HirModule, HirParam, HirPattern,
+    HirPatternKind, HirProgram, HirStmt, HirStruct, HirTheorem, HirTypeAlias, HirVariant, LocalId,
+    LocalInfo, ModuleId, Type,
 };
 
 use super::SemaDiagnostic;
+use super::exhaustiveness::{CtorInfo, Pat, is_useful};
 use super::resolve::{PathMode, PathTarget, Resolution};
 
 pub struct CheckOutput {
@@ -55,6 +57,7 @@ pub fn check(resolution: &Resolution, diagnostics: Vec<SemaDiagnostic>) -> Check
         struct_fields: vec![None; def_count],
         alias_targets: vec![None; def_count],
         alias_in_progress: vec![false; def_count],
+        enum_arities: HashMap::new(),
         type_params: HashMap::new(),
         module: ModuleId(0),
         items: resolution
@@ -78,6 +81,8 @@ struct Checker<'a> {
     struct_fields: Vec<Option<Vec<HirField>>>,
     alias_targets: Vec<Option<Type>>,
     alias_in_progress: Vec<bool>,
+    /// Enum definition → arity of each variant (for pattern exhaustiveness).
+    enum_arities: HashMap<DefId, Vec<usize>>,
     /// Generic parameters of the declaration being resolved. M3 does not
     /// support generics, so they map to `Type::Error` after one diagnostic.
     type_params: HashMap<String, Type>,
@@ -271,6 +276,13 @@ impl Checker<'_> {
             });
         }
         self.end_type_params(saved);
+        self.enum_arities.insert(
+            def,
+            decl.variants
+                .iter()
+                .map(|variant| variant.fields.len())
+                .collect(),
+        );
         self.items[self.module.0 as usize][item_index] = Some(HirItem::Enum(HirEnum {
             def,
             name: decl.name.name.clone(),
@@ -853,13 +865,7 @@ impl Checker<'_> {
                     span,
                 )
             }
-            ExprKind::Match { .. } => {
-                self.unsupported(
-                    span,
-                    "`match` expressions are not supported yet (planned for M6)",
-                );
-                self.error_expr(span)
-            }
+            ExprKind::Match { scrutinee, arms } => self.check_match(ctx, scrutinee, arms, span),
             ExprKind::Error => self.error_expr(span),
         }
     }
@@ -1021,6 +1027,359 @@ impl Checker<'_> {
             Type::Adt(def),
             span,
         )
+    }
+
+    fn check_match(
+        &mut self,
+        ctx: &mut FnCtx,
+        scrutinee: &ast::Expr,
+        arms: &[ast::MatchArm],
+        span: Span,
+    ) -> HirExpr {
+        let scrutinee = self.check_expr(ctx, scrutinee);
+        let scrutinee_ty = scrutinee.ty.clone();
+        let mut hir_arms = Vec::new();
+        let mut arm_pats: Vec<Pat> = Vec::new();
+        let mut pattern_had_error = false;
+        let mut result_ty: Option<Type> = None;
+
+        for arm in arms {
+            ctx.push_scope();
+            let pattern = self.check_pattern(ctx, &arm.pattern, &scrutinee_ty);
+            if pattern.ty.is_error() || matches!(pattern.kind, HirPatternKind::Error) {
+                pattern_had_error = true;
+            }
+            let body = self.check_expr(ctx, &arm.body);
+            ctx.pop_scope();
+
+            result_ty = Some(match result_ty {
+                None => body.ty.clone(),
+                Some(previous) => self.join(
+                    &previous,
+                    &body.ty,
+                    body.span,
+                    "the arms of `match` must have the same type",
+                ),
+            });
+            arm_pats.push(self.hir_pattern_to_pat(&pattern));
+            hir_arms.push(HirMatchArm {
+                pattern,
+                body,
+                span: arm.span,
+            });
+        }
+
+        // Exhaustiveness and reachability. Skipped when patterns already
+        // failed to check, to avoid cascading diagnostics.
+        if !pattern_had_error && !scrutinee_ty.is_error() && scrutinee_ty != Type::Never {
+            let (missing, unreachable) = {
+                let info = CtorInfo {
+                    enums: &self.enum_arities,
+                };
+                let matrix: Vec<Vec<Pat>> = arm_pats.iter().map(|pat| vec![pat.clone()]).collect();
+                let missing = is_useful(&matrix, &[Pat::Wild], &info);
+                let mut unreachable = Vec::new();
+                let mut previous: Vec<Vec<Pat>> = Vec::new();
+                for (index, pat) in arm_pats.iter().enumerate() {
+                    if is_useful(&previous, std::slice::from_ref(pat), &info).is_none() {
+                        unreachable.push(index);
+                    }
+                    previous.push(vec![pat.clone()]);
+                }
+                (missing, unreachable)
+            };
+            if let Some(witness) = missing {
+                let rendered = self.render_pat(witness.first().unwrap_or(&Pat::Wild));
+                self.error(
+                    "E0601",
+                    span,
+                    format!("non-exhaustive `match`: pattern `{rendered}` is not covered"),
+                );
+            }
+            for index in unreachable {
+                self.warning("W0601", hir_arms[index].pattern.span, "unreachable pattern");
+            }
+        }
+
+        let ty = result_ty.unwrap_or(Type::Never);
+        self.expr(
+            HirExprKind::Match {
+                scrutinee: Box::new(scrutinee),
+                arms: hir_arms,
+            },
+            ty,
+            span,
+        )
+    }
+
+    fn check_pattern(
+        &mut self,
+        ctx: &mut FnCtx,
+        pattern: &ast::Pattern,
+        expected: &Type,
+    ) -> HirPattern {
+        let span = pattern.span;
+        match &pattern.kind {
+            ast::PatternKind::Wildcard => HirPattern {
+                kind: HirPatternKind::Wildcard,
+                ty: expected.clone(),
+                span,
+            },
+            ast::PatternKind::Int { value } => {
+                self.coerce(expected, &Type::Int, span, "an integer pattern");
+                HirPattern {
+                    kind: HirPatternKind::Int(*value),
+                    ty: Type::Int,
+                    span,
+                }
+            }
+            ast::PatternKind::Bool { value } => {
+                self.coerce(expected, &Type::Bool, span, "a boolean pattern");
+                HirPattern {
+                    kind: HirPatternKind::Bool(*value),
+                    ty: Type::Bool,
+                    span,
+                }
+            }
+            ast::PatternKind::Tuple(items) => {
+                let element_types: Vec<Type> = match expected {
+                    Type::Tuple(elements) if elements.len() == items.len() => elements.clone(),
+                    Type::Unit if items.is_empty() => Vec::new(),
+                    Type::Error => vec![Type::Error; items.len()],
+                    other => {
+                        self.error(
+                            "E0603",
+                            span,
+                            format!(
+                                "this pattern has {} element(s), but the scrutinee has type `{other}`",
+                                items.len()
+                            ),
+                        );
+                        vec![Type::Error; items.len()]
+                    }
+                };
+                let patterns: Vec<HirPattern> = items
+                    .iter()
+                    .zip(element_types)
+                    .map(|(item, ty)| self.check_pattern(ctx, item, &ty))
+                    .collect();
+                HirPattern {
+                    kind: HirPatternKind::Tuple(patterns),
+                    ty: expected.clone(),
+                    span,
+                }
+            }
+            ast::PatternKind::Path { path, args } => {
+                self.check_path_pattern(ctx, path, args.as_deref(), expected, span)
+            }
+            ast::PatternKind::Error => HirPattern {
+                kind: HirPatternKind::Error,
+                ty: Type::Error,
+                span,
+            },
+        }
+    }
+
+    fn check_path_pattern(
+        &mut self,
+        ctx: &mut FnCtx,
+        path: &ast::Path,
+        args: Option<&[ast::Pattern]>,
+        expected: &Type,
+        span: Span,
+    ) -> HirPattern {
+        // A bare single-segment name that does not resolve to a variant is a
+        // fresh binding (`_` was already turned into a wildcard by the parser).
+        if args.is_none() && path.segments.len() == 1 {
+            let name = &path.segments[0].name;
+            let resolved = self
+                .resolution
+                .resolve_path(self.module, path, PathMode::Value);
+            let is_variant = matches!(
+                resolved,
+                Ok(PathTarget::Def(def))
+                    if matches!(self.resolution.def(def).kind, DefKind::Variant(_))
+            );
+            if !is_variant {
+                if let Ok(PathTarget::Def(def)) = resolved {
+                    self.error(
+                        "E0603",
+                        span,
+                        format!(
+                            "`{name}` cannot be used as a pattern (it resolves to `{}`)",
+                            self.resolution.def(def).name
+                        ),
+                    );
+                    return error_pattern(span);
+                }
+                let local = ctx.push_local(LocalInfo {
+                    name: name.clone(),
+                    ty: expected.clone(),
+                    mutable: false,
+                    span: path.span,
+                });
+                let _ = ctx.insert(name.clone(), local);
+                return HirPattern {
+                    kind: HirPatternKind::Binding {
+                        local,
+                        name: name.clone(),
+                    },
+                    ty: expected.clone(),
+                    span,
+                };
+            }
+        }
+
+        // Variant pattern.
+        let variant = match self
+            .resolution
+            .resolve_path(self.module, path, PathMode::Value)
+        {
+            Ok(PathTarget::Def(def)) => def,
+            Ok(PathTarget::Module(_)) => {
+                self.error("E0603", span, "expected an enum variant, found a module");
+                return error_pattern(span);
+            }
+            Err(error) => {
+                self.error("E0301", error.span, error.message);
+                return error_pattern(span);
+            }
+        };
+        let DefKind::Variant(parent) = self.resolution.def(variant).kind else {
+            self.error(
+                "E0603",
+                span,
+                format!(
+                    "`{}` is not an enum variant",
+                    self.resolution.def(variant).name
+                ),
+            );
+            return error_pattern(span);
+        };
+        let index = self
+            .resolution
+            .def(parent)
+            .variant_defs
+            .iter()
+            .position(|candidate| *candidate == variant)
+            .unwrap_or(0) as u32;
+        self.coerce(expected, &Type::Adt(parent), span, "an enum pattern");
+
+        let payload: Vec<Type> = match &self.def_types[variant.0 as usize] {
+            Type::Fn { params, .. } => params.clone(),
+            _ => Vec::new(),
+        };
+        let variant_name = self.resolution.def(variant).name.clone();
+        let mut hir_args = Vec::new();
+        match args {
+            Some(args) => {
+                if args.len() != payload.len() {
+                    self.error(
+                        "E0603",
+                        span,
+                        format!(
+                            "variant `{variant_name}` has {} field(s), but {} pattern(s) were given",
+                            payload.len(),
+                            args.len()
+                        ),
+                    );
+                }
+                for (arg, ty) in args.iter().zip(payload.iter()) {
+                    hir_args.push(self.check_pattern(ctx, arg, ty));
+                }
+                for arg in args.iter().skip(payload.len()) {
+                    hir_args.push(self.check_pattern(ctx, arg, &Type::Error));
+                }
+            }
+            None => {
+                if !payload.is_empty() {
+                    self.error(
+                        "E0603",
+                        span,
+                        format!(
+                            "variant `{variant_name}` requires {} argument(s)",
+                            payload.len()
+                        ),
+                    );
+                }
+            }
+        }
+        HirPattern {
+            kind: HirPatternKind::Variant {
+                def: variant,
+                index,
+                args: hir_args,
+            },
+            ty: Type::Adt(parent),
+            span,
+        }
+    }
+
+    fn hir_pattern_to_pat(&self, pattern: &HirPattern) -> Pat {
+        match &pattern.kind {
+            HirPatternKind::Wildcard | HirPatternKind::Binding { .. } | HirPatternKind::Error => {
+                Pat::Wild
+            }
+            HirPatternKind::Int(value) => Pat::Int(*value),
+            HirPatternKind::Bool(value) => Pat::Bool(*value),
+            HirPatternKind::Variant { def, index, args } => {
+                // The matrix algorithm reasons about the enum, not the variant.
+                let enum_def = match self.resolution.def(*def).kind {
+                    DefKind::Variant(parent) => parent,
+                    _ => *def,
+                };
+                Pat::Variant {
+                    def: enum_def,
+                    index: *index,
+                    args: args
+                        .iter()
+                        .map(|arg| self.hir_pattern_to_pat(arg))
+                        .collect(),
+                }
+            }
+            HirPatternKind::Tuple(items) => Pat::Tuple(
+                items
+                    .iter()
+                    .map(|item| self.hir_pattern_to_pat(item))
+                    .collect(),
+            ),
+        }
+    }
+
+    fn render_pat(&self, pat: &Pat) -> String {
+        match pat {
+            Pat::Wild => "_".to_string(),
+            Pat::Bool(value) => value.to_string(),
+            Pat::Int(value) => value.to_string(),
+            Pat::Variant { def, index, args } => {
+                let enum_def = self.resolution.def(*def);
+                let variant_name = enum_def
+                    .variant_defs
+                    .get(*index as usize)
+                    .map(|variant| self.resolution.def(*variant).name.clone())
+                    .unwrap_or_else(|| format!("variant{index}"));
+                let mut text = format!("{}::{variant_name}", enum_def.name);
+                if !args.is_empty() {
+                    text.push('(');
+                    for (position, arg) in args.iter().enumerate() {
+                        if position > 0 {
+                            text.push_str(", ");
+                        }
+                        text.push_str(&self.render_pat(arg));
+                    }
+                    text.push(')');
+                }
+                text
+            }
+            Pat::Tuple(items) => {
+                let inner = items
+                    .iter()
+                    .map(|item| self.render_pat(item))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("({inner})")
+            }
+        }
     }
 
     fn check_binary(&mut self, op: BinaryOp, lhs: &HirExpr, rhs: &HirExpr, span: Span) -> Type {
@@ -1228,6 +1587,14 @@ impl FnCtx {
 
     fn pop_scope(&mut self) {
         self.scopes.pop();
+    }
+}
+
+fn error_pattern(span: Span) -> HirPattern {
+    HirPattern {
+        kind: HirPatternKind::Error,
+        ty: Type::Error,
+        span,
     }
 }
 
@@ -1490,9 +1857,95 @@ mod tests {
     // -- error recovery and unsupported constructs ------------------------------
 
     #[test]
-    fn match_is_unsupported() {
-        let out = analyze_one("fn main() { match 1 { _ => 2 } }");
-        assert!(codes(&out).contains(&"E0310"));
+    fn match_binds_variables() {
+        let out = assert_ok("fn main(x: Int) -> Int { match x { n => n + 1 } }");
+        let tail = fn_item(&out).body.tail.as_ref().unwrap();
+        let HirExprKind::Match { arms, .. } = &tail.kind else {
+            panic!("expected a match expression");
+        };
+        assert_eq!(arms.len(), 1);
+        assert!(matches!(
+            arms[0].pattern.kind,
+            HirPatternKind::Binding { .. }
+        ));
+    }
+
+    #[test]
+    fn match_on_enum_with_payload() {
+        assert_ok(
+            "enum Option { Some(Int), None } \
+             fn unwrap_or(o: Option, fallback: Int) -> Int { \
+                 match o { Option::Some(v) => v, Option::None => fallback } }",
+        );
+    }
+
+    #[test]
+    fn non_exhaustive_match_reports_error() {
+        let out = analyze_one(
+            "enum Color { Red, Green } \
+             fn f(c: Color) -> Int { match c { Color::Red => 1 } }",
+        );
+        assert!(codes(&out).contains(&"E0601"), "{:?}", out.diagnostics);
+    }
+
+    #[test]
+    fn wildcard_makes_match_exhaustive() {
+        assert_ok(
+            "enum Color { Red, Green } \
+             fn f(c: Color) -> Int { match c { Color::Red => 1, _ => 0 } }",
+        );
+    }
+
+    #[test]
+    fn int_match_without_wildcard_is_non_exhaustive() {
+        let out = analyze_one("fn main(x: Int) -> Int { match x { 0 => 1, 1 => 2 } }");
+        assert!(codes(&out).contains(&"E0601"), "{:?}", out.diagnostics);
+        assert_ok("fn main(x: Int) -> Int { match x { 0 => 1, _ => 2 } }");
+    }
+
+    #[test]
+    fn unreachable_pattern_warns() {
+        let out = analyze_one("fn main(x: Int) -> Int { match x { _ => 1, 2 => 3 } }");
+        assert!(codes(&out).contains(&"W0601"), "{:?}", out.diagnostics);
+    }
+
+    #[test]
+    fn match_arms_must_agree() {
+        let out = analyze_one("fn main(x: Bool) -> Int { match x { true => 1, false => false } }");
+        assert!(codes(&out).contains(&"E0304"), "{:?}", out.diagnostics);
+    }
+
+    #[test]
+    fn variant_payload_arity_is_checked() {
+        let out = analyze_one(
+            "enum E { A(Int, Bool) } \
+             fn f(e: E) -> Int { match e { E::A(x) => 1 } }",
+        );
+        assert!(codes(&out).contains(&"E0603"), "{:?}", out.diagnostics);
+    }
+
+    #[test]
+    fn nested_patterns_are_exhaustive() {
+        assert_ok(
+            "enum E { A(Int, Bool), B } \
+             fn f(e: E) -> Int { \
+                 match e { E::A(0, true) => 1, E::A(n, false) => n, \
+                           E::A(_, true) => 2, E::B => 3 } }",
+        );
+    }
+
+    #[test]
+    fn tuple_patterns() {
+        assert_ok(
+            "fn main(pair: (Bool, Int)) -> Int { \
+                 match pair { (true, n) => n, (false, _) => 0 } }",
+        );
+    }
+
+    #[test]
+    fn bindings_are_scoped_to_the_arm() {
+        let out = analyze_one("fn main(x: Int) -> Int { match x { n => n }; n }");
+        assert!(codes(&out).contains(&"E0301"), "{:?}", out.diagnostics);
     }
 
     #[test]

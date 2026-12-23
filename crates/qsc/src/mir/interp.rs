@@ -370,6 +370,11 @@ impl Interpreter<'_> {
                 Some(function),
                 Some(terminator.span),
             )),
+            TerminatorKind::Trap => Err(RuntimeError::new(
+                RuntimeErrorKind::InvalidInstruction("executed a `trap` terminator".to_string()),
+                Some(function),
+                Some(terminator.span),
+            )),
         }
     }
 
@@ -457,6 +462,21 @@ impl Interpreter<'_> {
                 })
             }
             Rvalue::Call { .. } => unreachable!("calls are handled in execute_statement"),
+            Rvalue::Discriminant(place) => {
+                let frame = self.stack.last().expect("frame exists");
+                let value = read_place(frame, place)
+                    .map_err(|kind| RuntimeError::new(kind, Some(function), Some(span)))?;
+                match value {
+                    Value::Enum { variant, .. } => Ok(Value::Int(i64::from(variant))),
+                    other => Err(RuntimeError::new(
+                        RuntimeErrorKind::InvalidInstruction(format!(
+                            "`discriminant` requires an enum value, found `{other}`"
+                        )),
+                        Some(function),
+                        Some(span),
+                    )),
+                }
+            }
         }
     }
 }
@@ -511,15 +531,28 @@ fn write_place(frame: &mut Frame, place: &Place, value: Value) -> Result<(), Run
 fn project<'v>(value: &'v Value, projection: &Projection) -> Result<&'v Value, RuntimeErrorKind> {
     match (value, projection) {
         (Value::Tuple(fields), Projection::Field(index))
-        | (Value::Struct(fields), Projection::Field(index)) => {
+        | (Value::Struct(fields), Projection::Field(index))
+        | (Value::Enum { fields, .. }, Projection::Field(index)) => {
             fields.get(*index as usize).ok_or_else(|| {
                 RuntimeErrorKind::InvalidInstruction(format!(
                     "field index {index} is out of bounds"
                 ))
             })
         }
+        (Value::Enum { variant, .. }, Projection::Downcast(index)) => {
+            if variant == index {
+                Ok(value)
+            } else {
+                Err(RuntimeErrorKind::InvalidInstruction(format!(
+                    "downcast to variant {index}, but the value is variant {variant}"
+                )))
+            }
+        }
         (other, Projection::Field(index)) => Err(RuntimeErrorKind::InvalidInstruction(format!(
             "cannot project field {index} from `{other}`"
+        ))),
+        (other, Projection::Downcast(index)) => Err(RuntimeErrorKind::InvalidInstruction(format!(
+            "cannot downcast `{other}` to variant {index}"
         ))),
     }
 }
@@ -528,18 +561,37 @@ fn project_mut<'v>(
     value: &'v mut Value,
     projection: &Projection,
 ) -> Result<&'v mut Value, RuntimeErrorKind> {
-    match (value, projection) {
-        (Value::Tuple(fields), Projection::Field(index))
-        | (Value::Struct(fields), Projection::Field(index)) => {
-            fields.get_mut(*index as usize).ok_or_else(|| {
-                RuntimeErrorKind::InvalidInstruction(format!(
-                    "field index {index} is out of bounds"
-                ))
-            })
+    match projection {
+        Projection::Field(index) => match value {
+            Value::Tuple(fields) | Value::Struct(fields) | Value::Enum { fields, .. } => {
+                fields.get_mut(*index as usize).ok_or_else(|| {
+                    RuntimeErrorKind::InvalidInstruction(format!(
+                        "field index {index} is out of bounds"
+                    ))
+                })
+            }
+            other => Err(RuntimeErrorKind::InvalidInstruction(format!(
+                "cannot project field {index} from `{other}`"
+            ))),
+        },
+        Projection::Downcast(index) => {
+            let mismatch = match &*value {
+                Value::Enum { variant, .. } => {
+                    if variant == index {
+                        None
+                    } else {
+                        Some(format!(
+                            "downcast to variant {index}, but the value is variant {variant}"
+                        ))
+                    }
+                }
+                other => Some(format!("cannot downcast `{other}` to variant {index}")),
+            };
+            match mismatch {
+                None => Ok(value),
+                Some(message) => Err(RuntimeErrorKind::InvalidInstruction(message)),
+            }
         }
-        (other, Projection::Field(index)) => Err(RuntimeErrorKind::InvalidInstruction(format!(
-            "cannot project field {index} from `{other}`"
-        ))),
     }
 }
 
@@ -844,5 +896,64 @@ mod tests {
         let first = run(src).unwrap();
         let second = run(src).unwrap();
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn match_int_patterns() {
+        assert_eq!(
+            int(
+                "fn pick(x: Int) -> Int { match x { 0 => 10, 1 => 20, _ => 30 } } \
+                 fn main() -> Int { pick(1) + pick(5) }"
+            ),
+            50
+        );
+    }
+
+    #[test]
+    fn match_bool_patterns() {
+        assert_eq!(
+            int(
+                "fn pick(b: Bool) -> Int { match b { true => 1, false => 2 } } \
+                 fn main() -> Int { pick(true) * 10 + pick(false) }"
+            ),
+            12
+        );
+    }
+
+    #[test]
+    fn match_enum_payloads() {
+        assert_eq!(
+            int("enum Option { Some(Int), None } \
+                 fn unwrap_or(o: Option, fallback: Int) -> Int { \
+                     match o { Option::Some(v) => v, Option::None => fallback } } \
+                 fn main() -> Int { unwrap_or(Option::Some(5), 0) + unwrap_or(Option::None, 7) }"),
+            12
+        );
+    }
+
+    #[test]
+    fn match_nested_patterns() {
+        assert_eq!(
+            int("enum Pair { P(Int, Bool) } \
+                 fn f(p: Pair) -> Int { \
+                     match p { Pair::P(0, true) => 1, Pair::P(n, false) => n, Pair::P(_, true) => 2 } } \
+                 fn main() -> Int { f(Pair::P(0, true)) + f(Pair::P(5, false)) + f(Pair::P(9, true)) }"),
+            8
+        );
+    }
+
+    #[test]
+    fn match_tuple_patterns() {
+        assert_eq!(
+            int("fn f(pair: (Bool, Int)) -> Int { \
+                     match pair { (true, n) => n, (false, _) => 0 } } \
+                 fn main() -> Int { f((true, 9)) + f((false, 9)) }"),
+            9
+        );
+    }
+
+    #[test]
+    fn match_as_statement() {
+        assert_eq!(int("fn main() -> Int { match 1 { _ => 2, }; 5 }"), 5);
     }
 }
