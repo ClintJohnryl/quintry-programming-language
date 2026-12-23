@@ -36,7 +36,7 @@ pub mod kernel;
 pub mod prop;
 pub mod term;
 
-pub use kernel::{Context, KernelError, Limits, check, verify};
+pub use kernel::{Context, ExpectedShape, KernelError, Limits, check, verify};
 pub use prop::Prop;
 pub use term::Term;
 

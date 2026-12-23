@@ -99,6 +99,27 @@ impl Context {
     }
 }
 
+/// The kind of proposition a rule requires. Part of the structured kernel
+/// error, so consumers never parse display strings.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ExpectedShape {
+    Truth,
+    Implication,
+    Conjunction,
+    Disjunction,
+}
+
+impl ExpectedShape {
+    pub fn describe(self) -> &'static str {
+        match self {
+            ExpectedShape::Truth => "the proposition `⊤`",
+            ExpectedShape::Implication => "an implication",
+            ExpectedShape::Conjunction => "a conjunction",
+            ExpectedShape::Disjunction => "a disjunction",
+        }
+    }
+}
+
 /// Why a proof term was rejected.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KernelError {
@@ -110,7 +131,7 @@ pub enum KernelError {
     ConclusionMismatch { expected: Prop, actual: Prop },
     /// The proof form requires a proposition of a different shape.
     ShapeMismatch {
-        expected: &'static str,
+        expected: ExpectedShape,
         actual: Prop,
     },
     /// An introduction form appeared where only an inferable form is allowed.
@@ -132,7 +153,7 @@ impl fmt::Display for KernelError {
                 "the proof establishes `{actual}`, but `{expected}` was expected"
             ),
             KernelError::ShapeMismatch { expected, actual } => {
-                write!(f, "expected {expected}, found `{actual}`")
+                write!(f, "expected {}, found `{actual}`", expected.describe())
             }
             KernelError::NotInferable { term } => {
                 write!(f, "the {term} has no inferable conclusion in this position")
@@ -176,7 +197,7 @@ fn check_term(
         Term::TrueIntro => match expected {
             Prop::True => Ok(()),
             other => Err(KernelError::ShapeMismatch {
-                expected: "the proposition `⊤`",
+                expected: ExpectedShape::Truth,
                 actual: other.clone(),
             }),
         },
@@ -188,7 +209,7 @@ fn check_term(
                 result
             }
             other => Err(KernelError::ShapeMismatch {
-                expected: "an implication",
+                expected: ExpectedShape::Implication,
                 actual: other.clone(),
             }),
         },
@@ -198,21 +219,21 @@ fn check_term(
                 check_term(context, right, right_prop, depth, limits)
             }
             other => Err(KernelError::ShapeMismatch {
-                expected: "a conjunction",
+                expected: ExpectedShape::Conjunction,
                 actual: other.clone(),
             }),
         },
         Term::OrIntroLeft(proof) => match expected {
             Prop::Or(left, _) => check_term(context, proof, left, depth, limits),
             other => Err(KernelError::ShapeMismatch {
-                expected: "a disjunction",
+                expected: ExpectedShape::Disjunction,
                 actual: other.clone(),
             }),
         },
         Term::OrIntroRight(proof) => match expected {
             Prop::Or(_, right) => check_term(context, proof, right, depth, limits),
             other => Err(KernelError::ShapeMismatch {
-                expected: "a disjunction",
+                expected: ExpectedShape::Disjunction,
                 actual: other.clone(),
             }),
         },
@@ -221,7 +242,7 @@ fn check_term(
             let disjunction_prop = infer_term(context, disjunction, depth, limits)?;
             let Prop::Or(left, right) = disjunction_prop else {
                 return Err(KernelError::ShapeMismatch {
-                    expected: "a disjunction",
+                    expected: ExpectedShape::Disjunction,
                     actual: disjunction_prop,
                 });
             };
@@ -267,7 +288,7 @@ fn infer_term(
             let function_prop = infer_term(context, function, depth, limits)?;
             let Prop::Imp(antecedent, consequent) = function_prop else {
                 return Err(KernelError::ShapeMismatch {
-                    expected: "a function (implication)",
+                    expected: ExpectedShape::Implication,
                     actual: function_prop,
                 });
             };
@@ -279,7 +300,7 @@ fn infer_term(
             match pair_prop {
                 Prop::And(left, _) => Ok(*left),
                 other => Err(KernelError::ShapeMismatch {
-                    expected: "a conjunction",
+                    expected: ExpectedShape::Conjunction,
                     actual: other,
                 }),
             }
@@ -289,7 +310,7 @@ fn infer_term(
             match pair_prop {
                 Prop::And(_, right) => Ok(*right),
                 other => Err(KernelError::ShapeMismatch {
-                    expected: "a conjunction",
+                    expected: ExpectedShape::Conjunction,
                     actual: other,
                 }),
             }
@@ -593,6 +614,52 @@ mod tests {
         );
         assert_eq!(result.status, VerificationStatus::Verified);
         assert_eq!(result.error, None);
+    }
+
+    #[test]
+    fn shape_errors_are_structured() {
+        // `→I` against a non-implication.
+        let proof = Term::ImpIntro(Box::new(Term::TrueIntro));
+        let error = check(&Context::new(), &a(), &proof, limits()).unwrap_err();
+        assert!(matches!(
+            error,
+            KernelError::ShapeMismatch {
+                expected: ExpectedShape::Implication,
+                ..
+            }
+        ));
+
+        // `∧I` against a non-conjunction.
+        let proof = Term::AndIntro(Box::new(Term::TrueIntro), Box::new(Term::TrueIntro));
+        let error = check(&Context::new(), &b(), &proof, limits()).unwrap_err();
+        assert!(matches!(
+            error,
+            KernelError::ShapeMismatch {
+                expected: ExpectedShape::Conjunction,
+                ..
+            }
+        ));
+
+        // `∨I₁` against a non-disjunction.
+        let proof = Term::OrIntroLeft(Box::new(Term::TrueIntro));
+        let error = check(&Context::new(), &a(), &proof, limits()).unwrap_err();
+        assert!(matches!(
+            error,
+            KernelError::ShapeMismatch {
+                expected: ExpectedShape::Disjunction,
+                ..
+            }
+        ));
+
+        // `⊤I` against a non-truth.
+        let error = check(&Context::new(), &a(), &Term::TrueIntro, limits()).unwrap_err();
+        assert!(matches!(
+            error,
+            KernelError::ShapeMismatch {
+                expected: ExpectedShape::Truth,
+                ..
+            }
+        ));
     }
 
     #[test]

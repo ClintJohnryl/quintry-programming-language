@@ -25,10 +25,12 @@ use qsc::mir::lower::lower;
 use qsc::mir::ownership::{OwnershipError, check_borrows, check_ownership};
 use qsc::mir::validate::{ValidatedProgram, validate};
 use qsc::parser::parse;
+use qsc::qre;
 use qsc::sema::mono::{MonoLimits, monomorphize};
 use qsc::sema::{SemaDiagnostic, SemaOutput, SourceProvider, analyze};
 
 const USAGE: &str = "usage: quintry <lex|parse|check|hir|mir|codegen|run> <file>
+       quintry check [--explain] <file>
        quintry run [--engine interpreter|cranelift] [--trace] <file>";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -51,8 +53,8 @@ fn main() -> ExitCode {
     match args.as_slice() {
         [cmd, file] if cmd.as_str() == "lex" => lex_file(file),
         [cmd, file] if cmd.as_str() == "parse" => parse_file(file),
-        [cmd, file] if cmd.as_str() == "check" => analyze_file(file, false),
-        [cmd, file] if cmd.as_str() == "hir" => analyze_file(file, true),
+        [cmd, rest @ ..] if cmd.as_str() == "check" => check_command(rest),
+        [cmd, file] if cmd.as_str() == "hir" => analyze_file(file, true, false),
         [cmd, file] if cmd.as_str() == "mir" => mir_file(file),
         [cmd, file] if cmd.as_str() == "codegen" => codegen_file(file),
         [cmd, rest @ ..] if cmd.as_str() == "run" => run_command(rest),
@@ -279,7 +281,7 @@ fn parse_file(path: &str) -> ExitCode {
     }
 }
 
-fn analyze_file(path: &str, show_hir: bool) -> ExitCode {
+fn analyze_file(path: &str, show_hir: bool, explain: bool) -> ExitCode {
     let mut provider = FsProvider;
     let output = analyze(Path::new(path), &mut provider);
 
@@ -291,7 +293,11 @@ fn analyze_file(path: &str, show_hir: bool) -> ExitCode {
         }
     }
 
-    if report_sema_diagnostics(&output.sources, &output.hir.modules, &output.diagnostics) {
+    let failed = report_sema_diagnostics(&output.sources, &output.hir.modules, &output.diagnostics);
+    if explain {
+        print_explanations(&output);
+    }
+    if failed {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
@@ -465,4 +471,51 @@ fn render_runtime_error(error: &RuntimeError, modules: &[HirModule], sources: &[
         }
     }
     text
+}
+
+/// `quintry check [--explain] <file>`: the flag may appear before or after the
+/// file. Without it the command behaves exactly like plain `quintry check`.
+fn check_command(args: &[String]) -> ExitCode {
+    let mut explain = false;
+    let mut file: Option<&str> = None;
+    for arg in args {
+        match arg.as_str() {
+            "--explain" => explain = true,
+            other if other.starts_with("--") => {
+                eprintln!("error: unknown option `{other}`\n{USAGE}");
+                return ExitCode::from(2);
+            }
+            other if file.is_none() => file = Some(other),
+            other => {
+                eprintln!("error: unexpected argument `{other}`");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    match file {
+        Some(file) => analyze_file(file, false, explain),
+        None => {
+            eprintln!("error: no input file\n{USAGE}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+/// Renders one explanation per theorem report. Explanations are diagnostics
+/// (stderr), so stdout stays unchanged; they never alter exit codes or statuses.
+fn print_explanations(output: &SemaOutput) {
+    for theorem in &output.theorems {
+        let module = theorem.module.0 as usize;
+        match (output.sources.get(module), output.hir.modules.get(module)) {
+            (Some(source), Some(module)) => {
+                let explanation = qre::explain(theorem, source, &module.path);
+                eprint!("{}", explanation.render());
+            }
+            // Reports always carry a valid module id; stay graceful if not.
+            _ => eprintln!(
+                "explanation unavailable for theorem `{}`: unknown module",
+                theorem.name
+            ),
+        }
+    }
 }

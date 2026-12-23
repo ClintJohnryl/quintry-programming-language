@@ -219,7 +219,7 @@ One structured diagnostic type, rendered two ways (human-readable with source sn
 }
 ```
 
-`status` is one of `VERIFIED`, `INVALID`, `UNPROVEN` and may only be produced by the corresponding verification subsystem - QRE formats and explains it, it never invents it.
+`status` is one of `VERIFIED`, `INVALID`, `UNPROVEN` and may only be produced by the corresponding verification subsystem - QRE formats and explains it, it never invents it. Since M11 QRE (`qre/`) derives deterministic explanations and conservative, explicitly unverified suggestions from structured kernel errors, elaboration diagnostics and recorded proof provenance; `quintry check --explain` renders them on stderr without changing stdout or exit codes.
 
 ## 8. Non-goals for v0
 
@@ -347,9 +347,8 @@ The kernel is the only authority on proof validity; it has no dependencies and
 no `unsafe`.
 
 The compiler constructs obligations and records outcomes in HIR
-(`HirTheorem::status` ∈ `VERIFIED`/`INVALID`/`UNPROVEN`). No proof-term surface
-syntax exists yet, so theorems are `UNPROVEN` (`W0301`) - never `INVALID`. QRE
-will explain kernel results but cannot authorize them. See `docs/QPT.md`.
+(`HirTheorem::status` ∈ `VERIFIED`/`INVALID`/`UNPROVEN`). QRE (M11) explains
+kernel results but cannot authorize them. See `docs/QPT.md`.
 
 ## 16. QPT surface syntax and elaboration (M10, implemented)
 
@@ -360,3 +359,24 @@ outside the trusted kernel) resolves names, translates them to de Bruijn
 indices, and builds kernel terms; `qpt::verify` then decides the status recorded
 in HIR: `VERIFIED`, `INVALID` (`E1006`) or `UNPROVEN` (`W0301`). Elaboration is
 not verification and can never mark a theorem verified.
+
+## 17. QRE reasoning engine (M11, implemented)
+
+QRE (`qre/`) is the untrusted explanation layer. It consumes theorem reports
+from semantic analysis - status, structured kernel error, elaboration
+diagnostics and proof provenance - and produces deterministic explanations:
+one category (verified, unproven, elaboration failure, implication/conjunction/
+disjunction failure, proposition mismatch, assumption failure, falsehood
+elimination, resource limit), a summary, structured details, a source location
+and an optional conservative suggestion.
+
+Provenance is a `ProofEvent` per concluded proof statement (span, goal,
+elaborated term, active assumptions and their names); to locate the failing
+statement QRE re-checks events only through the public QPT API with their exact
+recorded context. Missing provenance falls back to the theorem-level error.
+
+QRE never assigns a status, authorizes a proof or overrides the kernel; the
+explained status is copied from the report. Suggestions are derived from
+structured errors, labeled "not verified", and never claim a repair is valid.
+`quintry check [--explain] <file>` exposes it on stderr; plain checking is
+unchanged.

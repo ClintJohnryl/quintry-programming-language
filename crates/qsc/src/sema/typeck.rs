@@ -42,6 +42,7 @@ use crate::hir::{
 };
 
 use super::SemaDiagnostic;
+use super::elaborate::TheoremCheck;
 use super::exhaustiveness::{CtorInfo, Pat, is_useful};
 use super::infer;
 use super::resolve::{PathMode, PathTarget, Resolution};
@@ -49,6 +50,8 @@ use super::resolve::{PathMode, PathTarget, Resolution};
 pub struct CheckOutput {
     pub hir: HirProgram,
     pub diagnostics: Vec<SemaDiagnostic>,
+    /// Per-theorem elaboration and verification results (consumed by QRE).
+    pub theorems: Vec<TheoremCheck>,
 }
 
 pub fn check(resolution: &Resolution, diagnostics: Vec<SemaDiagnostic>) -> CheckOutput {
@@ -68,6 +71,7 @@ pub fn check(resolution: &Resolution, diagnostics: Vec<SemaDiagnostic>) -> Check
             .iter()
             .map(|module| vec![None; module.program.items.len()])
             .collect(),
+        theorems: Vec::new(),
     };
     checker.check_signatures();
     checker.check_bodies();
@@ -92,6 +96,8 @@ struct Checker<'a> {
     module: ModuleId,
     /// Lowered items, indexed by module and AST item index.
     items: Vec<Vec<Option<HirItem>>>,
+    /// Theorem elaboration results, in declaration order.
+    theorems: Vec<TheoremCheck>,
 }
 
 impl Checker<'_> {
@@ -347,12 +353,12 @@ impl Checker<'_> {
             .clone();
         let status = match declaration {
             Item::Theorem(decl) => {
-                let check = crate::sema::elaborate::check_theorem(&decl);
+                let check = crate::sema::elaborate::check_theorem(&decl, self.module);
                 let had_errors = check
                     .diagnostics
                     .iter()
                     .any(|diag| diag.severity == crate::diag::Severity::Error);
-                for diag in check.diagnostics {
+                for diag in check.diagnostics.clone() {
                     self.diagnostics.push(SemaDiagnostic {
                         module: self.module,
                         diag,
@@ -361,7 +367,9 @@ impl Checker<'_> {
                 if check.status == qpt::VerificationStatus::Unproven && !had_errors {
                     self.warning("W0301", span, "theorem is UNPROVEN: no proof was supplied");
                 }
-                check.status
+                let status = check.status;
+                self.theorems.push(check);
+                status
             }
             _ => qpt::VerificationStatus::Unproven,
         };
@@ -2095,6 +2103,7 @@ impl Checker<'_> {
         CheckOutput {
             hir: HirProgram { modules, defs },
             diagnostics: self.diagnostics,
+            theorems: self.theorems,
         }
     }
 }

@@ -29,6 +29,8 @@ use crate::diag::{Diag, Span};
 
 /// Outcome of elaborating and checking one theorem.
 pub struct TheoremCheck {
+    pub name: String,
+    pub span: Span,
     pub proposition: Prop,
     /// Assumptions introduced by top-level `assume` statements.
     pub context: qpt::Context,
@@ -36,14 +38,36 @@ pub struct TheoremCheck {
     pub proof: Option<Term>,
     pub status: VerificationStatus,
     pub kernel_error: Option<qpt::KernelError>,
+    /// Every concluded proof statement with its source span, goal, term and
+    /// the assumptions active at that point. This is provenance for QRE -
+    /// the kernel never sees it.
+    pub events: Vec<ProofEvent>,
+    /// Module the theorem was declared in (used by QRE to render locations).
+    pub module: crate::hir::ModuleId,
     pub diagnostics: Vec<Diag>,
 }
 
+/// Source provenance of one elaborated proof statement.
+#[derive(Clone, Debug)]
+pub struct ProofEvent {
+    /// Span of the concluding statement.
+    pub span: Span,
+    /// Proposition the statement had to establish.
+    pub goal: Prop,
+    /// Elaborated kernel term.
+    pub term: Term,
+    /// Active assumptions, outermost first.
+    pub assumptions: Vec<Prop>,
+    /// Names of the active assumptions (parallel to `assumptions`).
+    pub assumption_names: Vec<String>,
+}
+
 /// Elaborates a theorem and submits its proof to the kernel.
-pub fn check_theorem(decl: &TheoremDecl) -> TheoremCheck {
+pub fn check_theorem(decl: &TheoremDecl, module: crate::hir::ModuleId) -> TheoremCheck {
     let mut elaborator = Elaborator {
         atoms: Vec::new(),
         diagnostics: Vec::new(),
+        events: Vec::new(),
     };
     for param in &decl.params {
         if is_prop_type(&param.ty) {
@@ -102,11 +126,15 @@ pub fn check_theorem(decl: &TheoremDecl) -> TheoremCheck {
     };
 
     TheoremCheck {
+        name: decl.name.name.clone(),
+        span: decl.span,
         proposition,
         context: kernel_context,
         proof,
         status,
         kernel_error,
+        events: elaborator.events,
+        module,
         diagnostics: elaborator.diagnostics,
     }
 }
@@ -118,6 +146,7 @@ fn is_prop_type(ty: &crate::ast::TypeExpr) -> bool {
 struct Elaborator {
     atoms: Vec<String>,
     diagnostics: Vec<Diag>,
+    events: Vec<ProofEvent>,
 }
 
 impl Elaborator {
@@ -181,6 +210,19 @@ impl Elaborator {
                 other => {
                     saw_conclusion = true;
                     term = self.conclude(other, context, goal);
+                    if let Some(concluded) = &term {
+                        // Provenance for QRE: never seen by the kernel.
+                        self.events.push(ProofEvent {
+                            span: other.span(),
+                            goal: goal.clone(),
+                            term: concluded.clone(),
+                            assumptions: context.iter().map(|(_, prop)| prop.clone()).collect(),
+                            assumption_names: context
+                                .iter()
+                                .map(|(name, _)| name.clone())
+                                .collect(),
+                        });
+                    }
                 }
             }
         }
@@ -520,7 +562,7 @@ pub fn check_theorem_source(source: &str) -> TheoremCheck {
             _ => None,
         })
         .expect("a theorem declaration");
-    check_theorem(declaration)
+    check_theorem(declaration, crate::hir::ModuleId(0))
 }
 
 #[cfg(test)]
@@ -664,6 +706,35 @@ mod tests {
         );
         assert!(codes(&check).contains(&"E1003"), "{:?}", check.diagnostics);
         assert_ne!(check.status, VerificationStatus::Verified);
+    }
+
+    #[test]
+    fn theorem_reports_carry_their_module() {
+        let out = crate::test_support::analyze_files(&[
+            (
+                "main.q",
+                "mod sub; theorem root(A: prop): A -> A { intro a: A { exact a; } }",
+            ),
+            (
+                "sub.q",
+                "theorem nested(A: prop): A -> A { intro a: A { exact a; } }",
+            ),
+        ]);
+        let root = out
+            .theorems
+            .iter()
+            .find(|theorem| theorem.name == "root")
+            .expect("root theorem");
+        let nested = out
+            .theorems
+            .iter()
+            .find(|theorem| theorem.name == "nested")
+            .expect("nested theorem");
+        assert_eq!(root.module, crate::hir::ModuleId(0));
+        assert_eq!(nested.module, crate::hir::ModuleId(1));
+        // Source lookup through the reported module finds the declaration.
+        assert!(out.sources[root.module.0 as usize].contains("theorem root"));
+        assert!(out.sources[nested.module.0 as usize].contains("theorem nested"));
     }
 
     #[test]

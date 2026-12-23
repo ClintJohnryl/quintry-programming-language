@@ -44,6 +44,8 @@ pub struct SemaOutput {
     pub diagnostics: Vec<SemaDiagnostic>,
     /// Source text indexed by [`ModuleId`].
     pub sources: Vec<String>,
+    /// Per-theorem verification results (consumed by QRE).
+    pub theorems: Vec<crate::sema::elaborate::TheoremCheck>,
 }
 
 /// Runs the full semantic pipeline on `entry_path`.
@@ -60,5 +62,6 @@ pub fn analyze(entry_path: &Path, provider: &mut dyn SourceProvider) -> SemaOutp
         hir: checked.hir,
         diagnostics: checked.diagnostics,
         sources,
+        theorems: checked.theorems,
     }
 }

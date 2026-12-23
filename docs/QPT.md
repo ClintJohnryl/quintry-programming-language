@@ -1,7 +1,7 @@
 # QPT - Quintry Proof Theory
 
-**Status:** M9 - the trusted kernel is implemented. The surface proof-term
-syntax is not.
+**Status:** M11 - the trusted kernel, the surface proof syntax and QRE
+explanations are implemented.
 
 ## 1. Purpose and principle
 
@@ -26,8 +26,8 @@ The trusted core is the `qpt` crate (`crates/qpt`):
 - Deterministic checking with an explicit recursion limit (`Limits`).
 
 Parsing, elaboration, diagnostics and explanations live outside the kernel and
-cannot authorize a proof. QRE (the reasoning engine) is future work and may
-only explain kernel results.
+cannot authorize a proof. QRE (the reasoning engine, M11) consumes kernel
+results and may only explain them: it never assigns or changes a status.
 
 ## 3. Logical foundation
 
@@ -204,12 +204,48 @@ classification.
 - The kernel does not depend on Cranelift or the interpreter, and native/MIR
   execution is never the authority on theorem validity.
 
+## 11.1 QRE reasoning engine (M11)
+
+QRE (`crates/qsc/src/qre/`) is the untrusted explanation layer between QPT and
+the user:
+
+```text
+QPT kernel ──▶ theorem report ──▶ QRE ──▶ explanation + suggestion
+  decides        (status, error,      (copies status,
+  validity        provenance)          never assigns it)
+```
+
+Responsibilities:
+
+- Explain `VERIFIED`, `INVALID` and `UNPROVEN` outcomes, kernel rejection
+  reasons (with `ExpectedShape`-structured errors), and elaboration failures.
+- Attribute explanations to the declaring module, theorem and source span.
+- Use recorded proof provenance (`ProofEvent`: per-statement span, goal,
+  elaborated term and active assumptions) to locate the failing statement.
+  When provenance is missing, fall back to the theorem-level kernel error.
+- Produce deterministic, conservative suggestions derived from structured
+  errors. A suggestion is labeled "not verified": it is never a guaranteed fix
+  and never a proof.
+
+Boundaries:
+
+- QRE cannot authorize a proof, override a kernel error, or turn `UNPROVEN`
+  into `VERIFIED`; the status in an explanation is copied from the report.
+- Provenance is re-checked only through the public QPT API with the exact
+  recorded context, goal and term - QRE never re-implements kernel rules.
+- QRE is not part of the trusted computing base.
+
+The CLI surface is `quintry check [--explain] <file>` (the flag may appear
+before or after the file). Explanations are diagnostics on stderr; stdout,
+exit codes and normal checking are unchanged when `--explain` is absent.
+
 ## 12. Known limitations
 
 - The kernel's logic has no equality, arithmetic, quantifiers or induction, so
   host-language propositions such as `a == a` cannot be expressed in it yet.
-- Proofs are explicit natural-deduction terms: there are no tactics, no
-  automated search and no proof explanation (QRE).
+- Proofs are explicit natural-deduction terms: there are no tactics and no
+  automated search. QRE explains results and suggests repairs, but it does not
+  repair proofs itself.
 - `exact` relies on the kernel for type comparison; other statements are
   goal-directed and reject shape mismatches during elaboration.
 - Contract verification is not implemented.

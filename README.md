@@ -2,7 +2,7 @@
 
 A programming language for AI-assisted software development: human-readable, machine-verifiable, and built for fast iteration.
 
-> Status: pre-implementation. This repository currently contains the engineering specification and the initial design/implementation proposals.
+> Status: milestone 11 - QRE explanation engine. See [docs/PLAN.md](docs/PLAN.md) for the progress log.
 
 ## What is Quintry?
 
@@ -15,6 +15,9 @@ Quintry combines:
 Guiding principle:
 
 > The AI proposes. The compiler analyzes. The verifier checks. The reasoning engine explains. The human remains in control.
+
+QRE only explains what QPT decided: it never authorizes a proof or changes a
+theorem's status (`VERIFIED`, `INVALID` or `UNPROVEN`).
 
 ## Documents
 
@@ -30,6 +33,7 @@ Guiding principle:
 cargo run -- lex path/to/file.q     # token stream
 cargo run -- parse path/to/file.q   # AST + diagnostics
 cargo run -- check path/to/file.q   # semantic analysis
+cargo run -- check --explain path/to/file.q # ... plus QRE explanations
 cargo run -- hir path/to/file.q     # typed HIR (development)
 cargo run -- mir path/to/file.q     # lowered MIR
 cargo run -- run path/to/file.q     # validate + execute
