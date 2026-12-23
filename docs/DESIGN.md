@@ -307,3 +307,19 @@ function-local value is rejected (`E0915`). Explicit reborrowing is not
 expressible without a dereference operator, and implicit call-site reborrows
 are unobservable while references are `Copy` and cannot be accessed through,
 so no parent/child loan model exists yet.
+
+## 13. Reference runtime representation (M8.4, implemented)
+
+The interpreter represents a reference as `(frame id, local, projection)` - a
+safe locator into its frame stack, resolved with bounds and variant checks (no
+pointers, no `unsafe`). Frames carry unique ids, so a stale reference is
+detected instead of aliasing a reused frame.
+
+Native references are real addresses: borrowed scalar locals are spilled to
+stack slots, aggregates are already addressable, and `Rvalue::Ref` lowers to
+the place's address (including nested field offsets). References are
+pointer-sized scalars in the ABI; mutability stays static.
+
+Because the grammar still has no dereference operator, reference identity is
+not observable from source: the runtime accessors are exercised by tests, and
+reborrowing/dereferencing should be designed together in a later milestone.

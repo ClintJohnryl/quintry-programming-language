@@ -16,10 +16,26 @@ functions.
 | `Bool` | `i8` (0 or 1) | 1 | 1 |
 | `Unit`, `Never` | no machine value | 0 | 1 |
 | `fn(...) -> ...` | function pointer | 8 | 8 |
-| `&T`, `&mut T` | opaque pointer | 8 | 8 |
+| `&T`, `&mut T` | pointer (see below) | 8 | 8 |
 
 `Text` has **no** native representation yet; it is rejected with a structured
 error (a string runtime needs a memory-management design first).
+
+### References (M8.4)
+
+- **Native:** a reference is the address of the referenced place, a
+  pointer-sized scalar passed in registers. Mutability is static: shared and
+  mutable references share one runtime representation, and the type system
+  keeps them distinct. Aggregate fields holding references follow normal field
+  layout. Borrowed scalar locals are spilled to stack slots (they need an
+  address); aggregates are already in memory.
+- **Interpreter:** a reference is a safe storage locator (frame id, local,
+  projection), resolved with bounds and variant checks. Stale targets are
+  controlled runtime errors, never memory errors.
+- **Validity:** the borrow checker guarantees that target storage outlives the
+  reference. There is no dereference syntax yet, so reference identity is not
+  observable from source; the runtime primitives are covered by tests.
+- **Destruction:** references own nothing, so no drop glue is required.
 
 ## 2. Structs and tuples
 

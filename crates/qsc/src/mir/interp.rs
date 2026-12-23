@@ -22,8 +22,9 @@ use std::fmt;
 use crate::diag::Span;
 
 use super::{
-    AggregateKind, BinOp, BlockId, ConstValue, FnId, MirFn, MirProgram, Operand, Place, Projection,
-    Rvalue, StatementKind, Terminator, TerminatorKind, UnOp, validate::ValidatedProgram,
+    AggregateKind, BinOp, BlockId, ConstValue, FnId, LocalId, MirFn, MirProgram, Operand, Place,
+    Projection, Rvalue, StatementKind, Terminator, TerminatorKind, UnOp,
+    validate::ValidatedProgram,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -93,6 +94,30 @@ impl fmt::Display for RuntimeError {
     }
 }
 
+/// Identifies storage managed by the interpreter: a stack frame (by its
+/// unique id), one of its locals, and a projection into that local's value.
+///
+/// This is a safe locator, not a pointer: resolving it re-checks the frame
+/// and the local, so stale references produce a controlled runtime error
+/// instead of invalid memory access.
+#[derive(Clone, Debug)]
+pub struct RefTarget {
+    pub frame: u64,
+    pub local: LocalId,
+    pub projection: Vec<Projection>,
+}
+
+impl PartialEq for RefTarget {
+    fn eq(&self, _other: &Self) -> bool {
+        // Reference identity is not observable in Quintry (there is no
+        // dereference syntax yet), so reference values compare equal; the
+        // storage locator exists for the runtime model and its tests.
+        true
+    }
+}
+
+impl Eq for RefTarget {}
+
 /// A runtime value.
 #[derive(Clone, PartialEq, Debug)]
 pub enum Value {
@@ -107,11 +132,11 @@ pub enum Value {
         fields: Vec<Value>,
     },
     Fn(FnId),
-    /// Opaque reference token. The language has no dereference operation yet,
-    /// so no aliasing semantics are observable at runtime (M8.4 will design
-    /// the real reference representation).
+    /// A reference to interpreter-managed storage. Its target is not part of
+    /// value equality (see [`RefTarget`]).
     Ref {
         mutable: bool,
+        target: RefTarget,
     },
 }
 
@@ -157,7 +182,7 @@ impl fmt::Display for Value {
                 Ok(())
             }
             Value::Fn(id) => write!(f, "fn{}", id.0),
-            Value::Ref { mutable } => f.write_str(if *mutable { "&mut _" } else { "&_" }),
+            Value::Ref { mutable, .. } => f.write_str(if *mutable { "&mut _" } else { "&_" }),
         }
     }
 }
@@ -176,6 +201,7 @@ pub fn interpret(program: ValidatedProgram<'_>, config: InterpreterConfig) -> Ex
         steps: 0,
         stack: Vec::new(),
         trace: Vec::new(),
+        next_frame_id: 0,
     };
     let value = interpreter.execute();
     ExecutionResult {
@@ -186,6 +212,9 @@ pub fn interpret(program: ValidatedProgram<'_>, config: InterpreterConfig) -> Ex
 }
 
 struct Frame {
+    /// Unique for the lifetime of the interpreter; never reused, so a stale
+    /// reference can be detected instead of silently aliasing a new frame.
+    id: u64,
     fn_id: FnId,
     /// `None` means uninitialized.
     locals: Vec<Option<Value>>,
@@ -201,6 +230,7 @@ struct Interpreter<'a> {
     steps: u64,
     stack: Vec<Frame>,
     trace: Vec<String>,
+    next_frame_id: u64,
 }
 
 impl Interpreter<'_> {
@@ -412,7 +442,10 @@ impl Interpreter<'_> {
         for (param, arg) in function.params.iter().zip(args) {
             locals[param.0 as usize] = Some(arg);
         }
+        let id = self.next_frame_id;
+        self.next_frame_id += 1;
         self.stack.push(Frame {
+            id,
             fn_id,
             locals,
             block: BlockId(0),
@@ -420,6 +453,114 @@ impl Interpreter<'_> {
             return_dest,
         });
         Ok(())
+    }
+
+    /// Resolves a reference to the value currently stored at its target.
+    ///
+    /// This is the runtime primitive a future dereference operator would use;
+    /// the grammar has no dereference yet, so it is exercised by tests.
+    #[allow(dead_code)] // used by tests; no dereference syntax exists yet
+    pub fn read_through(&self, reference: &Value) -> Result<Value, RuntimeError> {
+        match reference {
+            Value::Ref { target, .. } => self.resolve_target(target),
+            other => Err(RuntimeError {
+                kind: RuntimeErrorKind::InvalidInstruction(format!(
+                    "cannot dereference `{other}`: not a reference"
+                )),
+                file: None,
+                span: None,
+            }),
+        }
+    }
+
+    /// Writes through a mutable reference to its target storage.
+    ///
+    /// The static type system is the authority on borrow legality; the runtime
+    /// re-checks the reference tag and that the target still exists, so invalid
+    /// access is a controlled error rather than a panic.
+    #[allow(dead_code)] // used by tests; no dereference syntax exists yet
+    pub fn write_through(&mut self, reference: &Value, value: Value) -> Result<(), RuntimeError> {
+        let (mutable, frame_id, local, projection) = match reference {
+            Value::Ref { mutable, target } => (
+                *mutable,
+                target.frame,
+                target.local,
+                target.projection.clone(),
+            ),
+            other => {
+                return Err(RuntimeError {
+                    kind: RuntimeErrorKind::InvalidInstruction(format!(
+                        "cannot write through `{other}`: not a reference"
+                    )),
+                    file: None,
+                    span: None,
+                });
+            }
+        };
+        if !mutable {
+            return Err(RuntimeError {
+                kind: RuntimeErrorKind::InvalidInstruction(
+                    "cannot write through a shared reference".to_string(),
+                ),
+                file: None,
+                span: None,
+            });
+        }
+        let frame_index = self
+            .stack
+            .iter()
+            .position(|frame| frame.id == frame_id)
+            .ok_or_else(dangling_reference)?;
+        let slot = self.stack[frame_index]
+            .locals
+            .get_mut(local.0 as usize)
+            .ok_or_else(dangling_reference)?;
+        let Some(mut current) = slot.as_mut() else {
+            return Err(RuntimeError {
+                kind: RuntimeErrorKind::InvalidInstruction(
+                    "dereference of uninitialized storage".to_string(),
+                ),
+                file: None,
+                span: None,
+            });
+        };
+        for projection in &projection {
+            current = project_mut(current, projection).map_err(|kind| RuntimeError {
+                kind,
+                file: None,
+                span: None,
+            })?;
+        }
+        *current = value;
+        Ok(())
+    }
+
+    #[allow(dead_code)] // reached through read_through/write_through
+    fn resolve_target(&self, target: &RefTarget) -> Result<Value, RuntimeError> {
+        let frame = self
+            .stack
+            .iter()
+            .find(|frame| frame.id == target.frame)
+            .ok_or_else(dangling_reference)?;
+        let mut value = frame
+            .locals
+            .get(target.local.0 as usize)
+            .and_then(|slot| slot.as_ref())
+            .ok_or_else(|| RuntimeError {
+                kind: RuntimeErrorKind::InvalidInstruction(
+                    "dereference of uninitialized storage".to_string(),
+                ),
+                file: None,
+                span: None,
+            })?;
+        for projection in &target.projection {
+            value = project(value, projection).map_err(|kind| RuntimeError {
+                kind,
+                file: None,
+                span: None,
+            })?;
+        }
+        Ok(value.clone())
     }
 
     fn eval_operand(
@@ -471,7 +612,17 @@ impl Interpreter<'_> {
                     },
                 })
             }
-            Rvalue::Ref { mutable, .. } => Ok(Value::Ref { mutable: *mutable }),
+            Rvalue::Ref { mutable, place } => {
+                let frame = self.stack.last().expect("frame exists").id;
+                Ok(Value::Ref {
+                    mutable: *mutable,
+                    target: RefTarget {
+                        frame,
+                        local: place.local,
+                        projection: place.projection.clone(),
+                    },
+                })
+            }
             Rvalue::Call { .. } => unreachable!("calls are handled in execute_statement"),
             Rvalue::Discriminant(place) => {
                 let frame = self.stack.last().expect("frame exists");
@@ -489,6 +640,17 @@ impl Interpreter<'_> {
                 }
             }
         }
+    }
+}
+
+#[allow(dead_code)] // used through the reference accessors
+fn dangling_reference() -> RuntimeError {
+    RuntimeError {
+        kind: RuntimeErrorKind::InvalidInstruction(
+            "reference to storage that no longer exists".to_string(),
+        ),
+        file: None,
+        span: None,
     }
 }
 
@@ -966,6 +1128,124 @@ mod tests {
     #[test]
     fn match_as_statement() {
         assert_eq!(int("fn main() -> Int { match 1 { _ => 2, }; 5 }"), 5);
+    }
+
+    // -- reference storage model (internal primitive) -------------------------
+
+    fn storage_interpreter(program: &MirProgram) -> Interpreter<'_> {
+        Interpreter {
+            program,
+            config: InterpreterConfig::default(),
+            steps: 0,
+            stack: Vec::new(),
+            trace: Vec::new(),
+            next_frame_id: 0,
+        }
+    }
+
+    fn push_storage_frame(interpreter: &mut Interpreter<'_>, locals: Vec<Option<Value>>) {
+        let id = interpreter.next_frame_id;
+        interpreter.next_frame_id += 1;
+        interpreter.stack.push(Frame {
+            id,
+            fn_id: FnId(0),
+            locals,
+            block: BlockId(0),
+            statement: 0,
+            return_dest: None,
+        });
+    }
+
+    #[test]
+    fn reference_targets_identify_storage() {
+        let program = empty_program();
+        let mut interpreter = storage_interpreter(&program);
+        push_storage_frame(&mut interpreter, vec![Some(Value::Int(1))]);
+        let reference = Value::Ref {
+            mutable: true,
+            target: RefTarget {
+                frame: 0,
+                local: LocalId(0),
+                projection: Vec::new(),
+            },
+        };
+        assert_eq!(interpreter.read_through(&reference).unwrap(), Value::Int(1));
+        interpreter
+            .write_through(&reference, Value::Int(42))
+            .unwrap();
+        assert_eq!(
+            interpreter.read_through(&reference).unwrap(),
+            Value::Int(42)
+        );
+    }
+
+    #[test]
+    fn reference_targets_project_into_aggregates() {
+        let program = empty_program();
+        let mut interpreter = storage_interpreter(&program);
+        push_storage_frame(
+            &mut interpreter,
+            vec![Some(Value::Struct(vec![Value::Int(1), Value::Bool(true)]))],
+        );
+        let reference = Value::Ref {
+            mutable: false,
+            target: RefTarget {
+                frame: 0,
+                local: LocalId(0),
+                projection: vec![Projection::Field(1)],
+            },
+        };
+        assert_eq!(
+            interpreter.read_through(&reference).unwrap(),
+            Value::Bool(true)
+        );
+    }
+
+    #[test]
+    fn stale_reference_targets_are_controlled_errors() {
+        let program = empty_program();
+        let interpreter = storage_interpreter(&program);
+        let reference = Value::Ref {
+            mutable: true,
+            target: RefTarget {
+                frame: 99,
+                local: LocalId(0),
+                projection: Vec::new(),
+            },
+        };
+        let error = interpreter.read_through(&reference).unwrap_err();
+        assert!(matches!(
+            error.kind,
+            RuntimeErrorKind::InvalidInstruction(_)
+        ));
+    }
+
+    #[test]
+    fn shared_references_cannot_be_written_through() {
+        let program = empty_program();
+        let mut interpreter = storage_interpreter(&program);
+        push_storage_frame(&mut interpreter, vec![Some(Value::Int(1))]);
+        let reference = Value::Ref {
+            mutable: false,
+            target: RefTarget {
+                frame: 0,
+                local: LocalId(0),
+                projection: Vec::new(),
+            },
+        };
+        assert!(
+            interpreter
+                .write_through(&reference, Value::Int(2))
+                .is_err()
+        );
+    }
+
+    fn empty_program() -> MirProgram {
+        MirProgram {
+            functions: Vec::new(),
+            adts: Vec::new(),
+            entry: None,
+        }
     }
 
     #[test]

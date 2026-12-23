@@ -30,6 +30,8 @@
 //! results upward. The driver inspects the recorded error after `main`
 //! returns, which keeps error behavior identical to the interpreter's.
 
+use std::collections::HashSet;
+
 use cranelift_codegen::Context;
 use cranelift_codegen::ir::{
     self, AbiParam, Block, InstBuilder, MemFlagsData, Signature, StackSlot, StackSlotData,
@@ -497,6 +499,19 @@ enum AbiType {
     Nothing,
 }
 
+/// Locals whose address is taken by a borrow: they must live in memory.
+fn borrowed_locals(function: &MirFn) -> HashSet<LocalId> {
+    let mut locals = HashSet::new();
+    for block in &function.blocks {
+        for statement in &block.statements {
+            if let StatementKind::Assign(_, Rvalue::Ref { place, .. }) = &statement.kind {
+                locals.insert(place.local);
+            }
+        }
+    }
+    locals
+}
+
 fn abi_type(program: &MirProgram, pointer: Type, ty: &MirType) -> Result<AbiType, CodegenError> {
     match ty {
         MirType::Int => Ok(AbiType::Scalar(types::I64)),
@@ -625,14 +640,28 @@ impl Translation<'_, '_, '_> {
             self.blocks.push(self.builder.create_block());
         }
 
-        // Storage for every local: scalars in SSA variables, aggregates in
-        // stack slots (parameters and the sret place are pointers instead).
+        // Storage for every local: scalars in SSA variables (unless their
+        // address is taken), aggregates in stack slots (parameters and the
+        // sret place are pointers instead).
+        let borrowed = borrowed_locals(self.function);
         for index in 0..self.function.locals.len() {
             let ty = self.function.locals[index].ty.clone();
             let span = self.function.locals[index].span;
             let storage = match abi_type(self.program, self.pointer, &ty) {
                 Ok(AbiType::Scalar(machine)) => {
-                    LocalStorage::Scalar(self.builder.declare_var(machine))
+                    if borrowed.contains(&LocalId(index as u32)) {
+                        // A borrowed scalar needs an address, so it lives in
+                        // memory instead of an SSA variable.
+                        match layout::layout_of(self.program, &ty) {
+                            Ok(layout) => LocalStorage::Slot(self.create_aggregate_slot(&layout)),
+                            Err(error) => {
+                                self.error(span, error.message);
+                                LocalStorage::None
+                            }
+                        }
+                    } else {
+                        LocalStorage::Scalar(self.builder.declare_var(machine))
+                    }
                 }
                 Ok(AbiType::Aggregate(layout)) => {
                     let is_parameter = (index == 0 && self.is_aggregate_return())
@@ -690,8 +719,21 @@ impl Translation<'_, '_, '_> {
                     let ty = self.function.locals[param.0 as usize].ty.clone();
                     match abi_type(self.program, self.pointer, &ty) {
                         Ok(AbiType::Scalar(_)) => {
-                            if let LocalStorage::Scalar(var) = self.storage[param.0 as usize] {
-                                self.builder.def_var(var, entry_params[machine_index]);
+                            match self.storage[param.0 as usize] {
+                                LocalStorage::Scalar(var) => {
+                                    self.builder.def_var(var, entry_params[machine_index]);
+                                }
+                                LocalStorage::Slot(slot) => {
+                                    let address =
+                                        self.builder.ins().stack_addr(self.pointer, slot, 0);
+                                    self.builder.ins().store(
+                                        MemFlagsData::new(),
+                                        entry_params[machine_index],
+                                        address,
+                                        0,
+                                    );
+                                }
+                                _ => {}
                             }
                             machine_index += 1;
                         }
@@ -797,11 +839,14 @@ impl Translation<'_, '_, '_> {
                     self.assign(place, tag, span);
                 }
             }
-            Rvalue::Ref { .. } => {
-                self.error(
-                    span,
-                    "references are not supported by the Cranelift backend yet",
-                );
+            Rvalue::Ref {
+                place: borrowed, ..
+            } => {
+                // Mutability is static; the runtime value is the address of
+                // the borrowed place.
+                if let Some((address, _)) = self.place_address(borrowed, span) {
+                    self.assign(place, address, span);
+                }
             }
             Rvalue::Call { callee, args } => self.translate_call(place, callee, args, span),
         }
@@ -892,7 +937,17 @@ impl Translation<'_, '_, '_> {
                     return Some(self.builder.use_var(var));
                 }
                 LocalStorage::Slot(slot) => {
-                    return Some(self.builder.ins().stack_addr(self.pointer, slot, 0));
+                    let address = self.builder.ins().stack_addr(self.pointer, slot, 0);
+                    let ty = self.function.locals[place.local.0 as usize].ty.clone();
+                    return match abi_type(self.program, self.pointer, &ty) {
+                        Ok(AbiType::Scalar(machine)) => Some(self.builder.ins().load(
+                            machine,
+                            MemFlagsData::new(),
+                            address,
+                            0,
+                        )),
+                        _ => Some(address),
+                    };
                 }
                 LocalStorage::None => return None,
             }
@@ -1918,6 +1973,49 @@ mod tests {
                 "{errors:?}"
             ),
         }
+    }
+
+    #[test]
+    fn references_agree() {
+        assert_agree("fn main() -> Int { let value = 10; let r = &value; r; 1 }");
+        assert_agree(
+            "fn ignore(r: &Int) -> Int { 1 } fn main() -> Int { let value = 10; ignore(&value) }",
+        );
+        assert_agree(
+            "fn pass(r: &Int) -> &Int { r } \
+             fn main() -> Int { let value = 10; let r = pass(&value); r; 2 }",
+        );
+        assert_agree(
+            "struct P { x: Int, y: Int } \
+             fn main() -> Int { let p = P { x: 1, y: 2 }; let r = &p.x; r; 3 }",
+        );
+        assert_agree(
+            "struct P { x: Int } fn take(p: &P) -> Int { 4 } \
+             fn main() -> Int { let p = P { x: 1 }; take(&p) }",
+        );
+        assert_agree("fn main() -> Int { let mut value = 1; let r = &mut value; r; 5 }");
+        assert_agree(
+            "fn two(a: &Int, b: &mut Int) -> Int { 6 } \
+             fn main() -> Int { let mut x = 1; let y = 2; two(&y, &mut x) }",
+        );
+        assert_agree(
+            "struct Holder { r: &Int } \
+             fn main() -> Int { let value = 1; let holder = Holder { r: &value }; holder; 7 }",
+        );
+        assert_agree(
+            "fn depth(r: &Int, n: Int) -> Int { \
+                 if n == 0 { 0 } else { depth(r, n - 1) + 1 } } \
+             fn main() -> Int { let value = 1; depth(&value, 5) }",
+        );
+        assert_agree(
+            "struct Inner { v: Int } struct Outer { inner: Inner } \
+             fn main() -> Int { let o = Outer { inner: Inner { v: 3 } }; let r = &o.inner.v; r; 9 }",
+        );
+        assert_agree(
+            "fn hold<T>(r: &T) -> Int { 1 } \
+             fn main() -> Int { let value = 1; hold(&value) }",
+        );
+        assert_agree("fn main() -> Int { let value = 1; let r = &value; let s = r; s; 10 }");
     }
 
     #[test]
