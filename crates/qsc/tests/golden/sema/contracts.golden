@@ -1,0 +1,32 @@
+== hir ==
+(program
+  (module id=0 name="main" path="main.q"
+    (fn @1:1-6:2 def=0 name="divide" ret=Int
+      (params
+        (param @1:11-1:17 local=0 name="a" type=Int)
+        (param @1:19-1:25 local=1 name="b" type=Int))
+      (requires
+        (binary @2:14-2:20 type=Bool op="!="
+          (local @2:14-2:15 type=Int id=1)
+          (int @2:19-2:20 type=Int value=0)))
+      (ensures
+        (binary @3:13-3:36 type=Bool op="=="
+          (binary @3:13-3:31 type=Int op="+"
+            (binary @3:13-3:23 type=Int op="*"
+              (local @3:13-3:19 type=Int id=2)
+              (local @3:22-3:23 type=Int id=1))
+            (binary @3:26-3:31 type=Int op="%"
+              (local @3:26-3:27 type=Int id=0)
+              (local @3:30-3:31 type=Int id=1)))
+          (local @3:35-3:36 type=Int id=0)))
+      (locals
+        (local @3:13-3:36 id=2 name="result" mutable=false type=Int))
+      (block @4:1-6:2 type=Int
+        (tail
+          (binary @5:5-5:10 type=Int op="/"
+            (local @5:5-5:6 type=Int id=0)
+            (local @5:9-5:10 type=Int id=1)))))))
+== defs ==
+0 Fn "divide" module=0 @1:1-6:2
+
+== diagnostics ==

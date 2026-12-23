@@ -1,0 +1,52 @@
+== hir ==
+(program
+  (module id=0 name="main" path="main.q"
+    (struct @1:1-4:2 def=0 name="Point"
+      (field @2:5-2:11 index=0 name="x" type=Int)
+      (field @3:5-3:11 index=1 name="y" type=Int))
+    (enum @6:1-9:2 def=1 name="Color"
+      (variant @7:5-7:8 def=2 name="Red")
+      (variant @8:5-8:23 def=3 name="Rgb" field=Int field=Int field=Int))
+    (type-alias @11:1-11:19 def=4 name="Number" target=Int)
+    (const @13:1-13:44 def=5 name="ORIGIN" type=Adt(0)
+      (struct-expr @13:23-13:43 type=Adt(0) def=0
+        (field-init @13:31-13:35 index=0 name="x"
+          (int @13:34-13:35 type=Int value=0))
+        (field-init @13:37-13:41 index=1 name="y"
+          (int @13:40-13:41 type=Int value=0))))
+    (fn @15:1-20:2 def=6 name="main" ret=Int
+      (params
+        (param @15:9-15:17 local=0 name="p" type=Adt(0)))
+      (locals
+        (local @16:9-16:10 id=1 name="c" mutable=false type=Adt(1))
+        (local @17:9-17:10 id=2 name="r" mutable=false type=Adt(1))
+        (local @18:9-18:10 id=3 name="n" mutable=false type=Int))
+      (block @15:26-20:2 type=Int
+        (let @16:5-16:33 local=1 name="c" mutable=false type=Adt(1)
+          (call @16:13-16:32 type=Adt(1)
+            (callee
+              (item @16:13-16:23 type=fn(Int, Int, Int) -> Adt(1) def=3))
+            (args
+              (int @16:24-16:25 type=Int value=1)
+              (int @16:27-16:28 type=Int value=2)
+              (int @16:30-16:31 type=Int value=3))))
+        (let @17:5-17:24 local=2 name="r" mutable=false type=Adt(1)
+          (item @17:13-17:23 type=Adt(1) def=2))
+        (let @18:5-18:31 local=3 name="n" mutable=false type=Int
+          (binary @18:21-18:30 type=Int op="+"
+            (field @18:21-18:24 type=Int index=0 name="x"
+              (local @18:21-18:22 type=Adt(0) id=0))
+            (field @18:27-18:30 type=Int index=1 name="y"
+              (local @18:27-18:28 type=Adt(0) id=0))))
+        (tail
+          (local @19:5-19:6 type=Int id=3))))))
+== defs ==
+0 Struct "Point" module=0 @1:1-4:2
+1 Enum "Color" module=0 @6:1-9:2
+2 Variant "Red" parent=1 module=0 @7:5-7:8
+3 Variant "Rgb" parent=1 module=0 @8:5-8:23
+4 TypeAlias "Number" module=0 @11:1-11:19
+5 Const "ORIGIN" module=0 @13:1-13:44
+6 Fn "main" module=0 @15:1-20:2
+
+== diagnostics ==

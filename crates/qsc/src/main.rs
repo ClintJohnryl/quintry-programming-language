@@ -5,22 +5,37 @@
 //! Commands:
 //!   quintry lex <file>     print the token stream of a file
 //!   quintry parse <file>   print the AST and diagnostics of a file
+//!   quintry check <file>   run semantic analysis and print diagnostics
+//!   quintry hir <file>     print the typed HIR and diagnostics (development)
 
 use std::io::Write;
+use std::path::Path;
 use std::process::ExitCode;
 
 use qsc::ast::sexpr;
 use qsc::diag::{Diag, LineIndex, Severity};
 use qsc::lexer::lex;
 use qsc::parser::parse;
+use qsc::sema::{SourceProvider, analyze};
 
-const USAGE: &str = "usage: quintry <lex|parse> <file>";
+const USAGE: &str = "usage: quintry <lex|parse|check|hir> <file>";
+
+/// Reads module files from the filesystem.
+struct FsProvider;
+
+impl SourceProvider for FsProvider {
+    fn read(&mut self, path: &Path) -> Result<String, String> {
+        std::fs::read_to_string(path).map_err(|err| err.to_string())
+    }
+}
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.as_slice() {
         [cmd, file] if cmd.as_str() == "lex" => lex_file(file),
         [cmd, file] if cmd.as_str() == "parse" => parse_file(file),
+        [cmd, file] if cmd.as_str() == "check" => analyze_file(file, false),
+        [cmd, file] if cmd.as_str() == "hir" => analyze_file(file, true),
         _ => {
             eprintln!("{USAGE}");
             ExitCode::from(2)
@@ -64,6 +79,9 @@ fn report_diagnostics<'a>(src: &str, diagnostics: impl IntoIterator<Item = &'a D
             diag.message,
             index.render_span(src, diag.span)
         );
+        for note in &diag.notes {
+            eprintln!("  note: {note}");
+        }
     }
     failed
 }
@@ -111,6 +129,45 @@ fn parse_file(path: &str) -> ExitCode {
 
     let diagnostics = lexed.diagnostics.iter().chain(parsed.diagnostics.iter());
     if report_diagnostics(&src, diagnostics) {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+fn analyze_file(path: &str, show_hir: bool) -> ExitCode {
+    let mut provider = FsProvider;
+    let output = analyze(Path::new(path), &mut provider);
+
+    if show_hir {
+        let mut rendered = output.hir.sexpr(&output.sources);
+        rendered.push('\n');
+        if let Some(code) = print_stdout(&rendered) {
+            return code;
+        }
+    }
+
+    let mut failed = false;
+    for diagnostic in &output.diagnostics {
+        failed |= diagnostic.diag.severity == Severity::Error;
+        let module = diagnostic.module.0 as usize;
+        let source = &output.sources[module];
+        let index = LineIndex::new(source);
+        let file = &output.hir.modules[module].path;
+        eprintln!(
+            "{}[{}]: {} at {}:{}",
+            diagnostic.diag.severity.as_str(),
+            diagnostic.diag.code,
+            diagnostic.diag.message,
+            file,
+            index.render_span(source, diagnostic.diag.span)
+        );
+        for note in &diagnostic.diag.notes {
+            eprintln!("  note: {note}");
+        }
+    }
+
+    if failed {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS

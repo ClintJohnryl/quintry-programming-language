@@ -1,0 +1,17 @@
+== hir ==
+(program
+  (module id=0 name="main" path="main.q"
+    (fn @1:1-4:2 def=0 name="main" ret=Unit
+      (params)
+      (locals
+        (local @2:9-2:13 id=0 name="café" mutable=false type=Text)
+        (local @3:9-3:11 id=1 name="变量" mutable=false type=Text))
+      (block @1:11-4:2 type=Unit
+        (let @2:5-2:26 local=0 name="café" mutable=false type=Text
+          (str @2:16-2:25 type=Text value="naïve 🌍"))
+        (let @3:5-3:19 local=1 name="变量" mutable=false type=Text
+          (local @3:14-3:18 type=Text id=0))))))
+== defs ==
+0 Fn "main" module=0 @1:1-4:2
+
+== diagnostics ==

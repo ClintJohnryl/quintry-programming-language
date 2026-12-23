@@ -80,6 +80,16 @@ impl Diag {
         }
     }
 
+    pub fn warning(code: &'static str, span: Span, message: impl Into<String>) -> Self {
+        Diag {
+            code,
+            severity: Severity::Warning,
+            message: message.into(),
+            span,
+            notes: Vec::new(),
+        }
+    }
+
     pub fn with_note(mut self, note: impl Into<String>) -> Self {
         self.notes.push(note.into());
         self

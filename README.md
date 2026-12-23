@@ -28,6 +28,8 @@ Guiding principle:
 ```sh
 cargo run -- lex path/to/file.q     # token stream
 cargo run -- parse path/to/file.q   # AST + diagnostics
+cargo run -- check path/to/file.q   # semantic analysis
+cargo run -- hir path/to/file.q     # typed HIR (development)
 ```
 
 ## Development environment

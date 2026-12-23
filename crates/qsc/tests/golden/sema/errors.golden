@@ -1,0 +1,39 @@
+== hir ==
+(program
+  (module id=0 name="main" path="main.q"
+    (fn @1:1-5:2 def=0 name="main" ret=Unit
+      (params)
+      (locals
+        (local @2:9-2:10 id=0 name="a" mutable=false type=Int)
+        (local @3:9-3:10 id=1 name="b" mutable=false type=<error>)
+        (local @4:9-4:10 id=2 name="c" mutable=false type=Int))
+      (block @1:11-5:2 type=Unit
+        (let @2:5-2:23 local=0 name="a" mutable=false type=Int
+          (bool @2:18-2:22 type=Bool value=true))
+        (let @3:5-3:21 local=1 name="b" mutable=false type=<error>
+          (error @3:13-3:20 type=<error>))
+        (let @4:5-4:20 local=2 name="c" mutable=false type=Int
+          (call @4:13-4:19 type=Int
+            (callee
+              (item @4:13-4:16 type=fn(Int, Int) -> Int def=1))
+            (args
+              (int @4:17-4:18 type=Int value=1))))))
+    (fn @7:1-9:2 def=1 name="add" ret=Int
+      (params
+        (param @7:8-7:14 local=0 name="x" type=Int)
+        (param @7:16-7:22 local=1 name="y" type=Int))
+      (locals)
+      (block @7:31-9:2 type=Int
+        (tail
+          (binary @8:5-8:10 type=Int op="+"
+            (local @8:5-8:6 type=Int id=0)
+            (local @8:9-8:10 type=Int id=1)))))))
+== defs ==
+0 Fn "main" module=0 @1:1-5:2
+1 Fn "add" module=0 @7:1-9:2
+
+== diagnostics ==
+E0304 error: type mismatch: expected `Int`, found `Bool` at main.q:2:18-2:22
+  note: while checking the initializer
+E0301 error: cannot find `missing` in this scope at main.q:3:13-3:20
+E0306 error: this call takes 2 arguments, but 1 was supplied at main.q:4:13-4:19

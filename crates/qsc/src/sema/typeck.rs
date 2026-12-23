@@ -1,0 +1,1565 @@
+//! Type checking and HIR construction.
+//!
+//! The checker runs in two passes so that items can refer to each other
+//! regardless of declaration order:
+//!
+//! 1. **Signatures:** resolve types of items, struct fields, enum variants,
+//!    type aliases. The result is cached per [`DefId`].
+//! 2. **Bodies:** check function bodies and const initializers, building the
+//!    typed HIR.
+//!
+//! # Initial type rules
+//!
+//! - Primitive types: `Int` (i64), `Bool`, `Text`, `Unit`, `Never`.
+//! - `()` is `Unit`; `(T)` is a one-element tuple; `(T, U)` is a tuple.
+//! - `Never` is the bottom type: a diverging expression may be used where any
+//!   other type is expected.
+//! - `&T` / `&mut T` are reference types. M3 checks their types only; borrow
+//!   checking is a later milestone.
+//! - Arithmetic (`+ - * / %`) and ordering (`< <= > >=`) require `Int`.
+//! - `==` / `!=` require both sides to have the same `Int` or `Bool` type.
+//! - `&&` / `||` require `Bool`.
+//! - `if`/`while` conditions must be `Bool`; both branches of `if` must agree.
+//! - `while` bodies must be `Unit`.
+//! - Calls require a function type; argument count and types must match.
+//! - `let` without an annotation takes the initializer's type.
+//! - Struct literals require every field exactly once.
+//!
+//! Types that are already invalid (`Type::Error`) propagate silently to avoid
+//! cascading diagnostics.
+
+use std::collections::HashMap;
+
+use crate::ast::{self, BinaryOp, ExprKind, Item, UnaryOp};
+use crate::diag::{Diag, LineIndex, Span};
+use crate::hir::{
+    DefId, DefInfo, DefKind, HirBlock, HirConst, HirEnum, HirExpr, HirExprKind, HirField,
+    HirFieldInit, HirFn, HirItem, HirLet, HirModule, HirParam, HirProgram, HirStmt, HirStruct,
+    HirTheorem, HirTypeAlias, HirVariant, LocalId, LocalInfo, ModuleId, Type,
+};
+
+use super::SemaDiagnostic;
+use super::resolve::{PathMode, PathTarget, Resolution};
+
+pub struct CheckOutput {
+    pub hir: HirProgram,
+    pub diagnostics: Vec<SemaDiagnostic>,
+}
+
+pub fn check(resolution: &Resolution, diagnostics: Vec<SemaDiagnostic>) -> CheckOutput {
+    let def_count = resolution.defs.len();
+    let mut checker = Checker {
+        resolution,
+        diagnostics,
+        def_types: vec![Type::Error; def_count],
+        struct_fields: vec![None; def_count],
+        alias_targets: vec![None; def_count],
+        alias_in_progress: vec![false; def_count],
+        type_params: HashMap::new(),
+        module: ModuleId(0),
+        items: resolution
+            .modules
+            .iter()
+            .map(|module| vec![None; module.program.items.len()])
+            .collect(),
+    };
+    checker.check_signatures();
+    checker.check_bodies();
+    checker.finish()
+}
+
+struct Checker<'a> {
+    resolution: &'a Resolution,
+    diagnostics: Vec<SemaDiagnostic>,
+    /// Resolved type of each definition (function signature, const type,
+    /// variant constructor type, ...).
+    def_types: Vec<Type>,
+    /// For structs: fields in declaration order.
+    struct_fields: Vec<Option<Vec<HirField>>>,
+    alias_targets: Vec<Option<Type>>,
+    alias_in_progress: Vec<bool>,
+    /// Generic parameters of the declaration being resolved. M3 does not
+    /// support generics, so they map to `Type::Error` after one diagnostic.
+    type_params: HashMap<String, Type>,
+    module: ModuleId,
+    /// Lowered items, indexed by module and AST item index.
+    items: Vec<Vec<Option<HirItem>>>,
+}
+
+impl Checker<'_> {
+    // -- diagnostics --------------------------------------------------------
+
+    fn error(&mut self, code: &'static str, span: Span, message: impl Into<String>) {
+        self.diagnostics.push(SemaDiagnostic {
+            module: self.module,
+            diag: Diag::error(code, span, message),
+        });
+    }
+
+    fn error_with_note(
+        &mut self,
+        code: &'static str,
+        span: Span,
+        message: impl Into<String>,
+        note: impl Into<String>,
+    ) {
+        self.diagnostics.push(SemaDiagnostic {
+            module: self.module,
+            diag: Diag::error(code, span, message).with_note(note),
+        });
+    }
+
+    fn warning(&mut self, code: &'static str, span: Span, message: impl Into<String>) {
+        self.diagnostics.push(SemaDiagnostic {
+            module: self.module,
+            diag: Diag::warning(code, span, message),
+        });
+    }
+
+    fn unsupported(&mut self, span: Span, message: impl Into<String>) {
+        self.error("E0310", span, message);
+    }
+
+    fn location(&self, module: ModuleId, span: Span) -> String {
+        let source = self.resolution.source(module);
+        let index = LineIndex::new(source);
+        index.render_span(source, span)
+    }
+
+    fn item_def(&self, item_index: usize) -> DefId {
+        self.resolution.modules[self.module.0 as usize].item_defs[item_index]
+            .expect("declaration items always have a DefId")
+    }
+
+    // -- generics (unsupported in M3) ----------------------------------------
+
+    fn begin_type_params(&mut self, generics: &[ast::Ident]) -> HashMap<String, Type> {
+        let saved = std::mem::take(&mut self.type_params);
+        if let Some(first) = generics.first() {
+            let span = first.span.join(generics.last().expect("non-empty").span);
+            self.unsupported(
+                span,
+                "generic parameters are not supported yet (planned for M6)",
+            );
+            for generic in generics {
+                self.type_params.insert(generic.name.clone(), Type::Error);
+            }
+        }
+        saved
+    }
+
+    fn end_type_params(&mut self, saved: HashMap<String, Type>) {
+        self.type_params = saved;
+    }
+
+    // -- pass 1: signatures ---------------------------------------------------
+
+    fn check_signatures(&mut self) {
+        for module_index in 0..self.resolution.modules.len() {
+            let module_id = ModuleId(module_index as u32);
+            self.module = module_id;
+            let item_count = self.resolution.modules[module_index].program.items.len();
+            for item_index in 0..item_count {
+                let item = self.resolution.modules[module_index].program.items[item_index].clone();
+                let def = self.resolution.modules[module_index].item_defs[item_index];
+                match &item {
+                    Item::Fn(decl) => self.signature_fn(def.expect("fn declaration"), decl),
+                    Item::Const(decl) => {
+                        self.signature_const(def.expect("const declaration"), decl)
+                    }
+                    Item::Struct(decl) => {
+                        self.signature_struct(def.expect("struct declaration"), decl, item_index)
+                    }
+                    Item::Enum(decl) => {
+                        self.signature_enum(def.expect("enum declaration"), decl, item_index)
+                    }
+                    Item::TypeAlias(decl) => {
+                        self.signature_type_alias(def.expect("type alias"), decl, item_index)
+                    }
+                    Item::Theorem(_) => {
+                        self.signature_theorem(def.expect("theorem declaration"), item_index)
+                    }
+                    Item::Mod(_) | Item::Use(_) => {}
+                }
+            }
+        }
+    }
+
+    fn signature_fn(&mut self, def: DefId, decl: &ast::FnDecl) {
+        let saved = self.begin_type_params(&decl.generics);
+        let mut params = Vec::new();
+        for param in &decl.params {
+            params.push(self.resolve_type(&param.ty));
+        }
+        let ret = decl
+            .ret
+            .as_ref()
+            .map(|ty| self.resolve_type(ty))
+            .unwrap_or(Type::Unit);
+        self.end_type_params(saved);
+        self.def_types[def.0 as usize] = Type::fn_type(params, ret);
+    }
+
+    fn signature_const(&mut self, def: DefId, decl: &ast::ConstDecl) {
+        let ty = self.resolve_type(&decl.ty);
+        self.def_types[def.0 as usize] = ty;
+    }
+
+    fn signature_struct(&mut self, def: DefId, decl: &ast::StructDecl, item_index: usize) {
+        let saved = self.begin_type_params(&decl.generics);
+        let mut fields: Vec<HirField> = Vec::new();
+        let mut seen: HashMap<String, Span> = HashMap::new();
+        for (index, field) in decl.fields.iter().enumerate() {
+            let ty = self.resolve_type(&field.ty);
+            if let Some(previous) = seen.insert(field.name.name.clone(), field.name.span) {
+                let location = self.location(self.module, previous);
+                self.error_with_note(
+                    "E0302",
+                    field.name.span,
+                    format!("field `{}` is declared multiple times", field.name.name),
+                    format!("previous declaration at {location}"),
+                );
+            }
+            fields.push(HirField {
+                index: index as u32,
+                name: field.name.name.clone(),
+                ty,
+                span: field.span,
+            });
+        }
+        self.end_type_params(saved);
+        self.def_types[def.0 as usize] = Type::Adt(def);
+        self.struct_fields[def.0 as usize] = Some(fields.clone());
+        self.items[self.module.0 as usize][item_index] = Some(HirItem::Struct(HirStruct {
+            def,
+            name: decl.name.name.clone(),
+            fields,
+            span: decl.span,
+        }));
+    }
+
+    fn signature_enum(&mut self, def: DefId, decl: &ast::EnumDecl, item_index: usize) {
+        let saved = self.begin_type_params(&decl.generics);
+        let variant_defs = self.resolution.def(def).variant_defs.clone();
+        let mut variants: Vec<HirVariant> = Vec::new();
+        let mut seen: HashMap<String, Span> = HashMap::new();
+        for (index, variant) in decl.variants.iter().enumerate() {
+            let variant_def = variant_defs[index];
+            if let Some(previous) = seen.insert(variant.name.name.clone(), variant.name.span) {
+                let location = self.location(self.module, previous);
+                self.error_with_note(
+                    "E0302",
+                    variant.name.span,
+                    format!("variant `{}` is declared multiple times", variant.name.name),
+                    format!("previous declaration at {location}"),
+                );
+            }
+            let mut fields = Vec::new();
+            for field in &variant.fields {
+                fields.push(self.resolve_type(field));
+            }
+            self.def_types[variant_def.0 as usize] = if fields.is_empty() {
+                Type::Adt(def)
+            } else {
+                Type::fn_type(fields.clone(), Type::Adt(def))
+            };
+            variants.push(HirVariant {
+                def: variant_def,
+                name: variant.name.name.clone(),
+                fields,
+                span: variant.span,
+            });
+        }
+        self.end_type_params(saved);
+        self.items[self.module.0 as usize][item_index] = Some(HirItem::Enum(HirEnum {
+            def,
+            name: decl.name.name.clone(),
+            variants,
+            span: decl.span,
+        }));
+    }
+
+    fn signature_type_alias(&mut self, def: DefId, decl: &ast::TypeAliasDecl, item_index: usize) {
+        let target = self.resolve_alias(def, decl.name.span);
+        self.items[self.module.0 as usize][item_index] = Some(HirItem::TypeAlias(HirTypeAlias {
+            def,
+            name: decl.name.name.clone(),
+            target,
+            span: decl.span,
+        }));
+    }
+
+    fn signature_theorem(&mut self, def: DefId, item_index: usize) {
+        let span = self.resolution.def(def).span;
+        self.warning(
+            "W0301",
+            span,
+            "theorem declarations are not checked yet (QPT is a later milestone)",
+        );
+        let name = self.resolution.def(def).name.clone();
+        self.items[self.module.0 as usize][item_index] =
+            Some(HirItem::Theorem(HirTheorem { def, name, span }));
+    }
+
+    // -- type resolution -------------------------------------------------------
+
+    fn resolve_alias(&mut self, def: DefId, use_span: Span) -> Type {
+        if let Some(target) = &self.alias_targets[def.0 as usize] {
+            return target.clone();
+        }
+        if self.alias_in_progress[def.0 as usize] {
+            let name = self.resolution.def(def).name.clone();
+            self.error(
+                "E0303",
+                use_span,
+                format!("cyclic type alias involving `{name}`"),
+            );
+            return Type::Error;
+        }
+
+        let data = self.resolution.def(def).clone();
+        let item = self.resolution.modules[data.module.0 as usize]
+            .program
+            .items[data.item_index]
+            .clone();
+        let Item::TypeAlias(decl) = item else {
+            return Type::Error;
+        };
+
+        self.alias_in_progress[def.0 as usize] = true;
+        let saved_module = self.module;
+        self.module = data.module;
+        let saved = self.begin_type_params(&decl.generics);
+        let target = self.resolve_type(&decl.ty);
+        self.end_type_params(saved);
+        self.module = saved_module;
+        self.alias_in_progress[def.0 as usize] = false;
+
+        self.alias_targets[def.0 as usize] = Some(target.clone());
+        target
+    }
+
+    fn resolve_type(&mut self, ty: &ast::TypeExpr) -> Type {
+        match &ty.kind {
+            ast::TypeExprKind::Path { name, generics } => {
+                if let Some(param) = self.type_params.get(&name.name) {
+                    return param.clone();
+                }
+                if !generics.is_empty() {
+                    self.unsupported(
+                        ty.span,
+                        "generic type arguments are not supported yet (planned for M6)",
+                    );
+                    return Type::Error;
+                }
+                match name.name.as_str() {
+                    "Int" => Type::Int,
+                    "Bool" => Type::Bool,
+                    "Unit" => Type::Unit,
+                    "Never" => Type::Never,
+                    "Text" => Type::Text,
+                    _ => {
+                        let path = ast::Path {
+                            segments: vec![name.clone()],
+                            span: ty.span,
+                        };
+                        match self
+                            .resolution
+                            .resolve_path(self.module, &path, PathMode::Type)
+                        {
+                            Ok(PathTarget::Def(def)) => match self.resolution.def(def).kind {
+                                DefKind::Struct | DefKind::Enum => Type::Adt(def),
+                                DefKind::TypeAlias => self.resolve_alias(def, ty.span),
+                                _ => {
+                                    self.error("E0305", ty.span, "expected a type");
+                                    Type::Error
+                                }
+                            },
+                            Ok(PathTarget::Module(_)) => {
+                                self.error("E0305", ty.span, "expected a type, found a module");
+                                Type::Error
+                            }
+                            Err(error) => {
+                                self.error("E0301", error.span, error.message);
+                                Type::Error
+                            }
+                        }
+                    }
+                }
+            }
+            ast::TypeExprKind::Tuple(elems) => {
+                if elems.is_empty() {
+                    Type::Unit
+                } else {
+                    Type::Tuple(elems.iter().map(|elem| self.resolve_type(elem)).collect())
+                }
+            }
+            ast::TypeExprKind::Ref { mutable, inner } => Type::Ref {
+                mutable: *mutable,
+                inner: Box::new(self.resolve_type(inner)),
+            },
+            ast::TypeExprKind::Fn { params, ret } => {
+                let params = params
+                    .iter()
+                    .map(|param| self.resolve_type(param))
+                    .collect();
+                let ret = ret
+                    .as_ref()
+                    .map(|ret| self.resolve_type(ret))
+                    .unwrap_or(Type::Unit);
+                Type::fn_type(params, ret)
+            }
+            ast::TypeExprKind::Error => Type::Error,
+        }
+    }
+
+    // -- pass 2: bodies ---------------------------------------------------------
+
+    fn check_bodies(&mut self) {
+        for module_index in 0..self.resolution.modules.len() {
+            let module_id = ModuleId(module_index as u32);
+            self.module = module_id;
+            let item_count = self.resolution.modules[module_index].program.items.len();
+            for item_index in 0..item_count {
+                let item = self.resolution.modules[module_index].program.items[item_index].clone();
+                match &item {
+                    Item::Fn(decl) => {
+                        let def = self.item_def(item_index);
+                        let hir = self.check_fn(def, decl);
+                        self.items[module_index][item_index] = Some(HirItem::Fn(hir));
+                    }
+                    Item::Const(decl) => {
+                        let def = self.item_def(item_index);
+                        let hir = self.check_const(def, decl);
+                        self.items[module_index][item_index] = Some(HirItem::Const(hir));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn check_fn(&mut self, def: DefId, decl: &ast::FnDecl) -> HirFn {
+        let fn_type = self.def_types[def.0 as usize].clone();
+        let (param_types, ret) = match fn_type {
+            Type::Fn { params, ret } => (params, *ret),
+            _ => (Vec::new(), Type::Unit),
+        };
+        let mut ctx = FnCtx::new(ret.clone());
+
+        for (param, ty) in decl.params.iter().zip(param_types) {
+            let local = ctx.push_local(LocalInfo {
+                name: param.name.name.clone(),
+                ty: ty.clone(),
+                mutable: false,
+                span: param.name.span,
+            });
+            if let Some(previous) = ctx.insert(param.name.name.clone(), local) {
+                let previous_span = ctx.local(previous).span;
+                let location = self.location(self.module, previous_span);
+                self.error_with_note(
+                    "E0302",
+                    param.name.span,
+                    format!("parameter `{}` is declared multiple times", param.name.name),
+                    format!("previous declaration at {location}"),
+                );
+            }
+            ctx.params.push(HirParam {
+                local,
+                name: param.name.name.clone(),
+                ty,
+                span: param.span,
+            });
+        }
+
+        let requires = if let Some(expr) = &decl.requires {
+            let hir = self.check_expr(&mut ctx, expr);
+            self.expect_type(&Type::Bool, &hir, "a `requires` clause must be `Bool`");
+            Some(hir)
+        } else {
+            None
+        };
+
+        let ensures = if let Some(expr) = &decl.ensures {
+            ctx.push_scope();
+            let result_local = ctx.push_local(LocalInfo {
+                name: "result".to_string(),
+                ty: ret.clone(),
+                mutable: false,
+                span: expr.span,
+            });
+            let _ = ctx.insert("result".to_string(), result_local);
+            let hir = self.check_expr(&mut ctx, expr);
+            self.expect_type(&Type::Bool, &hir, "an `ensures` clause must be `Bool`");
+            ctx.pop_scope();
+            Some(hir)
+        } else {
+            None
+        };
+
+        let body = self.check_block(&mut ctx, &decl.body);
+        self.coerce(&ret, &body.ty, decl.body.span, "the function body");
+
+        HirFn {
+            def,
+            name: decl.name.name.clone(),
+            params: ctx.params,
+            ret,
+            requires,
+            ensures,
+            body,
+            locals: ctx.locals,
+            span: decl.span,
+        }
+    }
+
+    fn check_const(&mut self, def: DefId, decl: &ast::ConstDecl) -> HirConst {
+        let expected = self.def_types[def.0 as usize].clone();
+        let mut ctx = FnCtx::new(Type::Unit);
+        let value = self.check_expr(&mut ctx, &decl.value);
+        self.coerce(
+            &expected,
+            &value.ty,
+            decl.value.span,
+            "the const initializer",
+        );
+        HirConst {
+            def,
+            name: decl.name.name.clone(),
+            ty: expected,
+            value,
+            span: decl.span,
+        }
+    }
+
+    // -- blocks and statements ----------------------------------------------------
+
+    fn check_block(&mut self, ctx: &mut FnCtx, block: &ast::Block) -> HirBlock {
+        ctx.push_scope();
+        let mut stmts = Vec::new();
+        for stmt in &block.statements {
+            match stmt {
+                ast::Stmt::Let(let_stmt) => stmts.push(HirStmt::Let(self.check_let(ctx, let_stmt))),
+                ast::Stmt::Expr(expr) => stmts.push(HirStmt::Expr(self.check_expr(ctx, expr))),
+            }
+        }
+        let tail = block
+            .tail
+            .as_ref()
+            .map(|expr| Box::new(self.check_expr(ctx, expr)));
+        let ty = tail.as_ref().map_or(Type::Unit, |expr| expr.ty.clone());
+        ctx.pop_scope();
+        HirBlock {
+            stmts,
+            tail,
+            ty,
+            span: block.span,
+        }
+    }
+
+    fn check_let(&mut self, ctx: &mut FnCtx, stmt: &ast::LetStmt) -> HirLet {
+        let init = self.check_expr(ctx, &stmt.init);
+        let ty = if let Some(annotation) = &stmt.ty {
+            let annotated = self.resolve_type(annotation);
+            self.coerce(&annotated, &init.ty, stmt.init.span, "the initializer");
+            annotated
+        } else {
+            init.ty.clone()
+        };
+        let local = ctx.push_local(LocalInfo {
+            name: stmt.name.name.clone(),
+            ty: ty.clone(),
+            mutable: stmt.mutable,
+            span: stmt.name.span,
+        });
+        // Same-scope rebinding shadows the previous binding (documented rule).
+        let _ = ctx.insert(stmt.name.name.clone(), local);
+        HirLet {
+            local,
+            name: stmt.name.name.clone(),
+            mutable: stmt.mutable,
+            ty,
+            init,
+            span: stmt.span,
+        }
+    }
+
+    // -- expressions ----------------------------------------------------------------
+
+    fn expr(&self, kind: HirExprKind, ty: Type, span: Span) -> HirExpr {
+        HirExpr { kind, ty, span }
+    }
+
+    fn error_expr(&self, span: Span) -> HirExpr {
+        self.expr(HirExprKind::Error, Type::Error, span)
+    }
+
+    fn check_expr(&mut self, ctx: &mut FnCtx, expr: &ast::Expr) -> HirExpr {
+        let span = expr.span;
+        match &expr.kind {
+            ExprKind::Int { value } => self.expr(HirExprKind::Int(*value), Type::Int, span),
+            ExprKind::Str { value } => self.expr(HirExprKind::Str(value.clone()), Type::Text, span),
+            ExprKind::Bool { value } => self.expr(HirExprKind::Bool(*value), Type::Bool, span),
+            ExprKind::Path(path) => self.check_path(ctx, path, span),
+            ExprKind::Tuple(elems) => {
+                let elems: Vec<HirExpr> = elems
+                    .iter()
+                    .map(|elem| self.check_expr(ctx, elem))
+                    .collect();
+                let ty = if elems.is_empty() {
+                    Type::Unit
+                } else {
+                    Type::Tuple(elems.iter().map(|elem| elem.ty.clone()).collect())
+                };
+                self.expr(HirExprKind::Tuple(elems), ty, span)
+            }
+            ExprKind::Struct { path, fields } => self.check_struct_expr(ctx, path, fields, span),
+            ExprKind::Field { base, field } => {
+                let base = self.check_expr(ctx, base);
+                let (index, name, ty) = match &base.ty {
+                    Type::Adt(def) => {
+                        let fields = self.struct_fields[def.0 as usize].clone();
+                        match fields {
+                            Some(fields) => match fields.iter().find(|f| f.name == field.name) {
+                                Some(found) => (found.index, found.name.clone(), found.ty.clone()),
+                                None => {
+                                    self.error(
+                                        "E0309",
+                                        field.span,
+                                        format!(
+                                            "type `{}` has no field `{}`",
+                                            self.resolution.def(*def).name,
+                                            field.name
+                                        ),
+                                    );
+                                    (u32::MAX, field.name.clone(), Type::Error)
+                                }
+                            },
+                            None => {
+                                self.error(
+                                    "E0309",
+                                    field.span,
+                                    format!(
+                                        "type `{}` has no fields",
+                                        self.resolution.def(*def).name
+                                    ),
+                                );
+                                (u32::MAX, field.name.clone(), Type::Error)
+                            }
+                        }
+                    }
+                    Type::Error => (u32::MAX, field.name.clone(), Type::Error),
+                    other => {
+                        self.error("E0309", field.span, format!("type `{other}` has no fields"));
+                        (u32::MAX, field.name.clone(), Type::Error)
+                    }
+                };
+                self.expr(
+                    HirExprKind::Field {
+                        base: Box::new(base),
+                        index,
+                        name,
+                    },
+                    ty,
+                    span,
+                )
+            }
+            ExprKind::Call { callee, args } => {
+                let callee = self.check_expr(ctx, callee);
+                let args: Vec<HirExpr> = args.iter().map(|arg| self.check_expr(ctx, arg)).collect();
+                let ty = match &callee.ty {
+                    Type::Fn { params, ret } => {
+                        if args.len() != params.len() {
+                            self.error(
+                                "E0306",
+                                span,
+                                format!(
+                                    "this call takes {} argument{}, but {} {} supplied",
+                                    params.len(),
+                                    if params.len() == 1 { "" } else { "s" },
+                                    args.len(),
+                                    if args.len() == 1 { "was" } else { "were" },
+                                ),
+                            );
+                        }
+                        for (index, (param, arg)) in params.iter().zip(args.iter()).enumerate() {
+                            self.coerce(
+                                param,
+                                &arg.ty,
+                                arg.span,
+                                &format!("argument {} of this call", index + 1),
+                            );
+                        }
+                        (**ret).clone()
+                    }
+                    Type::Error => Type::Error,
+                    other => {
+                        self.error(
+                            "E0308",
+                            callee.span,
+                            format!("expected a function, found `{other}`"),
+                        );
+                        Type::Error
+                    }
+                };
+                self.expr(
+                    HirExprKind::Call {
+                        callee: Box::new(callee),
+                        args,
+                    },
+                    ty,
+                    span,
+                )
+            }
+            ExprKind::Block(block) => {
+                let block = self.check_block(ctx, block);
+                let ty = block.ty.clone();
+                self.expr(HirExprKind::Block(block), ty, span)
+            }
+            ExprKind::If {
+                cond,
+                then_block,
+                else_branch,
+            } => {
+                let cond = self.check_expr(ctx, cond);
+                self.expect_type(&Type::Bool, &cond, "an `if` condition must be `Bool`");
+                let then_block = self.check_block(ctx, then_block);
+                let else_branch = else_branch
+                    .as_ref()
+                    .map(|branch| Box::new(self.check_expr(ctx, branch)));
+                let ty = match &else_branch {
+                    Some(branch) => self.join(
+                        &then_block.ty,
+                        &branch.ty,
+                        span,
+                        "both branches of `if` must have the same type",
+                    ),
+                    None => {
+                        self.coerce(
+                            &Type::Unit,
+                            &then_block.ty,
+                            then_block.span,
+                            "an `if` without `else` must have type `Unit`",
+                        );
+                        Type::Unit
+                    }
+                };
+                self.expr(
+                    HirExprKind::If {
+                        cond: Box::new(cond),
+                        then_block,
+                        else_branch,
+                    },
+                    ty,
+                    span,
+                )
+            }
+            ExprKind::While { cond, body } => {
+                let cond = self.check_expr(ctx, cond);
+                self.expect_type(&Type::Bool, &cond, "a `while` condition must be `Bool`");
+                ctx.loop_depth += 1;
+                let body = self.check_block(ctx, body);
+                ctx.loop_depth -= 1;
+                self.coerce(
+                    &Type::Unit,
+                    &body.ty,
+                    body.span,
+                    "the body of `while` must have type `Unit`",
+                );
+                self.expr(
+                    HirExprKind::While {
+                        cond: Box::new(cond),
+                        body,
+                    },
+                    Type::Unit,
+                    span,
+                )
+            }
+            ExprKind::Return(value) => {
+                let value = value
+                    .as_ref()
+                    .map(|value| Box::new(self.check_expr(ctx, value)));
+                let actual = value.as_ref().map_or(Type::Unit, |value| value.ty.clone());
+                let ret = ctx.ret.clone();
+                self.coerce(&ret, &actual, span, "the return value");
+                self.expr(HirExprKind::Return(value), Type::Never, span)
+            }
+            ExprKind::Break => {
+                if ctx.loop_depth == 0 {
+                    self.error("E0311", span, "`break` outside of a loop");
+                }
+                self.expr(HirExprKind::Break, Type::Never, span)
+            }
+            ExprKind::Continue => {
+                if ctx.loop_depth == 0 {
+                    self.error("E0311", span, "`continue` outside of a loop");
+                }
+                self.expr(HirExprKind::Continue, Type::Never, span)
+            }
+            ExprKind::Unary { op, operand } => {
+                let operand = self.check_expr(ctx, operand);
+                let ty = match op {
+                    UnaryOp::Neg => {
+                        if !matches!(operand.ty, Type::Int | Type::Error) {
+                            self.error(
+                                "E0307",
+                                operand.span,
+                                format!("unary `-` expects `Int`, found `{}`", operand.ty),
+                            );
+                        }
+                        Type::Int
+                    }
+                    UnaryOp::Not => {
+                        if !matches!(operand.ty, Type::Bool | Type::Error) {
+                            self.error(
+                                "E0307",
+                                operand.span,
+                                format!("unary `!` expects `Bool`, found `{}`", operand.ty),
+                            );
+                        }
+                        Type::Bool
+                    }
+                    UnaryOp::Ref | UnaryOp::RefMut => {
+                        if operand.ty.is_error() {
+                            Type::Error
+                        } else {
+                            Type::Ref {
+                                mutable: *op == UnaryOp::RefMut,
+                                inner: Box::new(operand.ty.clone()),
+                            }
+                        }
+                    }
+                };
+                self.expr(
+                    HirExprKind::Unary {
+                        op: *op,
+                        operand: Box::new(operand),
+                    },
+                    ty,
+                    span,
+                )
+            }
+            ExprKind::Binary { op, lhs, rhs } => {
+                let lhs = self.check_expr(ctx, lhs);
+                let rhs = self.check_expr(ctx, rhs);
+                let ty = self.check_binary(*op, &lhs, &rhs, span);
+                self.expr(
+                    HirExprKind::Binary {
+                        op: *op,
+                        lhs: Box::new(lhs),
+                        rhs: Box::new(rhs),
+                    },
+                    ty,
+                    span,
+                )
+            }
+            ExprKind::Match { .. } => {
+                self.unsupported(
+                    span,
+                    "`match` expressions are not supported yet (planned for M6)",
+                );
+                self.error_expr(span)
+            }
+            ExprKind::Error => self.error_expr(span),
+        }
+    }
+
+    fn check_path(&mut self, ctx: &mut FnCtx, path: &ast::Path, span: Span) -> HirExpr {
+        if path.segments.len() == 1
+            && let Some(local) = ctx.lookup(&path.segments[0].name)
+        {
+            let ty = ctx.local(local).ty.clone();
+            return self.expr(HirExprKind::Local(local), ty, span);
+        }
+        match self
+            .resolution
+            .resolve_path(self.module, path, PathMode::Value)
+        {
+            Ok(PathTarget::Def(def)) => {
+                let ty = self.def_types[def.0 as usize].clone();
+                self.expr(HirExprKind::Item(def), ty, span)
+            }
+            Ok(PathTarget::Module(_)) => {
+                // Unreachable for `PathMode::Value`, kept for totality.
+                self.error("E0301", span, "expected a value, found a module");
+                self.error_expr(span)
+            }
+            Err(error) => {
+                self.error("E0301", error.span, error.message);
+                self.error_expr(span)
+            }
+        }
+    }
+
+    fn check_struct_expr(
+        &mut self,
+        ctx: &mut FnCtx,
+        path: &ast::Path,
+        fields: &[ast::FieldInit],
+        span: Span,
+    ) -> HirExpr {
+        let def = match self
+            .resolution
+            .resolve_path(self.module, path, PathMode::Type)
+        {
+            Ok(PathTarget::Def(def)) => match self.resolution.def(def).kind {
+                DefKind::Struct => Some(def),
+                DefKind::Enum => {
+                    self.error(
+                        "E0305",
+                        path.span,
+                        "enum values are constructed with `Enum::Variant(..)`, not struct syntax",
+                    );
+                    None
+                }
+                DefKind::TypeAlias => {
+                    self.error(
+                        "E0305",
+                        path.span,
+                        "a type alias cannot be used as a struct constructor",
+                    );
+                    None
+                }
+                _ => {
+                    self.error("E0305", path.span, "expected a struct type");
+                    None
+                }
+            },
+            Ok(PathTarget::Module(_)) => {
+                self.error("E0305", path.span, "expected a struct type, found a module");
+                None
+            }
+            Err(error) => {
+                self.error("E0301", error.span, error.message);
+                None
+            }
+        };
+
+        let struct_name = def.map(|def| self.resolution.def(def).name.clone());
+        let struct_fields = def.and_then(|def| self.struct_fields[def.0 as usize].clone());
+        let mut hir_fields = Vec::new();
+        let mut seen: Vec<String> = Vec::new();
+        for init in fields {
+            let value = self.check_expr(ctx, &init.value);
+            if seen.contains(&init.name.name) {
+                self.error(
+                    "E0302",
+                    init.name.span,
+                    format!("field `{}` is initialized multiple times", init.name.name),
+                );
+            }
+            seen.push(init.name.name.clone());
+            match &struct_fields {
+                Some(struct_fields) => {
+                    match struct_fields.iter().find(|f| f.name == init.name.name) {
+                        Some(found) => {
+                            self.coerce(
+                                &found.ty,
+                                &value.ty,
+                                init.value.span,
+                                "a struct field initializer",
+                            );
+                            hir_fields.push(HirFieldInit {
+                                index: found.index,
+                                name: init.name.name.clone(),
+                                value,
+                                span: init.span,
+                            });
+                        }
+                        None => {
+                            self.error(
+                                "E0301",
+                                init.name.span,
+                                format!(
+                                    "struct `{}` has no field `{}`",
+                                    struct_name.as_deref().unwrap_or("<error>"),
+                                    init.name.name
+                                ),
+                            );
+                            hir_fields.push(HirFieldInit {
+                                index: u32::MAX,
+                                name: init.name.name.clone(),
+                                value,
+                                span: init.span,
+                            });
+                        }
+                    }
+                }
+                None => hir_fields.push(HirFieldInit {
+                    index: u32::MAX,
+                    name: init.name.name.clone(),
+                    value,
+                    span: init.span,
+                }),
+            }
+        }
+
+        let Some(def) = def else {
+            return self.error_expr(span);
+        };
+        if let Some(struct_fields) = &struct_fields {
+            for field in struct_fields {
+                if !seen.contains(&field.name) {
+                    self.error(
+                        "E0312",
+                        span,
+                        format!(
+                            "missing field `{}` in initializer of `{}`",
+                            field.name,
+                            self.resolution.def(def).name
+                        ),
+                    );
+                }
+            }
+        }
+
+        self.expr(
+            HirExprKind::Struct {
+                def,
+                fields: hir_fields,
+            },
+            Type::Adt(def),
+            span,
+        )
+    }
+
+    fn check_binary(&mut self, op: BinaryOp, lhs: &HirExpr, rhs: &HirExpr, span: Span) -> Type {
+        match op {
+            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => {
+                self.require_int(lhs, op);
+                self.require_int(rhs, op);
+                Type::Int
+            }
+            BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
+                self.require_int(lhs, op);
+                self.require_int(rhs, op);
+                Type::Bool
+            }
+            BinaryOp::Eq | BinaryOp::Ne => {
+                if lhs.ty.is_error() || rhs.ty.is_error() {
+                    return Type::Bool;
+                }
+                if lhs.ty != rhs.ty {
+                    self.error(
+                        "E0307",
+                        span,
+                        format!("cannot compare `{}` with `{}`", lhs.ty, rhs.ty),
+                    );
+                } else if !matches!(lhs.ty, Type::Int | Type::Bool) {
+                    self.error(
+                        "E0307",
+                        span,
+                        format!("equality is not supported for `{}` yet", lhs.ty),
+                    );
+                }
+                Type::Bool
+            }
+            BinaryOp::And | BinaryOp::Or => {
+                self.require_bool(lhs, op);
+                self.require_bool(rhs, op);
+                Type::Bool
+            }
+        }
+    }
+
+    fn require_int(&mut self, expr: &HirExpr, op: BinaryOp) {
+        if !matches!(expr.ty, Type::Int | Type::Error) {
+            self.error(
+                "E0307",
+                expr.span,
+                format!(
+                    "`{}` expects `Int` operands, found `{}`",
+                    op_str(op),
+                    expr.ty
+                ),
+            );
+        }
+    }
+
+    fn require_bool(&mut self, expr: &HirExpr, op: BinaryOp) {
+        if !matches!(expr.ty, Type::Bool | Type::Error) {
+            self.error(
+                "E0307",
+                expr.span,
+                format!(
+                    "`{}` expects `Bool` operands, found `{}`",
+                    op_str(op),
+                    expr.ty
+                ),
+            );
+        }
+    }
+
+    // -- type relations ---------------------------------------------------------
+
+    /// Checks that `actual` may be used where `expected` is required.
+    fn coerce(&mut self, expected: &Type, actual: &Type, span: Span, context: &str) -> Type {
+        if expected.is_error() {
+            return actual.clone();
+        }
+        if actual.is_error() {
+            return expected.clone();
+        }
+        if matches!(actual, Type::Never) {
+            return expected.clone();
+        }
+        if expected == actual {
+            return expected.clone();
+        }
+        self.error_with_note(
+            "E0304",
+            span,
+            format!("type mismatch: expected `{expected}`, found `{actual}`"),
+            format!("while checking {context}"),
+        );
+        Type::Error
+    }
+
+    /// Joins the types of two branches that must agree.
+    fn join(&mut self, a: &Type, b: &Type, span: Span, context: &str) -> Type {
+        if a.is_error() {
+            return b.clone();
+        }
+        if b.is_error() {
+            return a.clone();
+        }
+        if matches!(a, Type::Never) {
+            return b.clone();
+        }
+        if matches!(b, Type::Never) {
+            return a.clone();
+        }
+        if a == b {
+            return a.clone();
+        }
+        self.error_with_note(
+            "E0304",
+            span,
+            format!("type mismatch: `{a}` and `{b}` are incompatible"),
+            context.to_string(),
+        );
+        Type::Error
+    }
+
+    fn expect_type(&mut self, expected: &Type, expr: &HirExpr, context: &str) {
+        self.coerce(expected, &expr.ty, expr.span, context);
+    }
+
+    // -- assembly ----------------------------------------------------------------
+
+    fn finish(self) -> CheckOutput {
+        let defs = self
+            .resolution
+            .defs
+            .iter()
+            .map(|def| DefInfo {
+                name: def.name.clone(),
+                kind: def.kind,
+                span: def.span,
+                module: def.module,
+            })
+            .collect();
+        let modules = self
+            .resolution
+            .modules
+            .iter()
+            .enumerate()
+            .map(|(index, module)| HirModule {
+                id: module.id,
+                name: module.name.clone(),
+                path: module.path.display().to_string(),
+                imports: module.imports.clone(),
+                items: self.items[index].iter().flatten().cloned().collect(),
+            })
+            .collect();
+        CheckOutput {
+            hir: HirProgram { modules, defs },
+            diagnostics: self.diagnostics,
+        }
+    }
+}
+
+struct FnCtx {
+    ret: Type,
+    params: Vec<HirParam>,
+    locals: Vec<LocalInfo>,
+    scopes: Vec<HashMap<String, LocalId>>,
+    loop_depth: usize,
+}
+
+impl FnCtx {
+    fn new(ret: Type) -> Self {
+        FnCtx {
+            ret,
+            params: Vec::new(),
+            locals: Vec::new(),
+            scopes: vec![HashMap::new()],
+            loop_depth: 0,
+        }
+    }
+
+    fn push_local(&mut self, info: LocalInfo) -> LocalId {
+        let id = LocalId(self.locals.len() as u32);
+        self.locals.push(info);
+        id
+    }
+
+    fn local(&self, id: LocalId) -> &LocalInfo {
+        &self.locals[id.0 as usize]
+    }
+
+    fn lookup(&self, name: &str) -> Option<LocalId> {
+        self.scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(name).copied())
+    }
+
+    fn insert(&mut self, name: String, id: LocalId) -> Option<LocalId> {
+        self.scopes
+            .last_mut()
+            .expect("at least one scope")
+            .insert(name, id)
+    }
+
+    fn push_scope(&mut self) {
+        self.scopes.push(HashMap::new());
+    }
+
+    fn pop_scope(&mut self) {
+        self.scopes.pop();
+    }
+}
+
+fn op_str(op: BinaryOp) -> &'static str {
+    use BinaryOp::*;
+    match op {
+        Or => "||",
+        And => "&&",
+        Eq => "==",
+        Ne => "!=",
+        Lt => "<",
+        Le => "<=",
+        Gt => ">",
+        Ge => ">=",
+        Add => "+",
+        Sub => "-",
+        Mul => "*",
+        Div => "/",
+        Rem => "%",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sema::{SemaOutput, SourceProvider, analyze};
+    use std::path::{Path, PathBuf};
+
+    struct MemoryProvider(HashMap<PathBuf, String>);
+
+    impl SourceProvider for MemoryProvider {
+        fn read(&mut self, path: &Path) -> Result<String, String> {
+            self.0
+                .get(path)
+                .cloned()
+                .ok_or_else(|| format!("no such file: {}", path.display()))
+        }
+    }
+
+    fn analyze_files(files: &[(&str, &str)]) -> SemaOutput {
+        let mut map = HashMap::new();
+        for (path, source) in files {
+            map.insert(PathBuf::from(path), source.to_string());
+        }
+        let mut provider = MemoryProvider(map);
+        analyze(Path::new(files[0].0), &mut provider)
+    }
+
+    fn analyze_one(source: &str) -> SemaOutput {
+        analyze_files(&[("main.q", source)])
+    }
+
+    fn assert_ok(source: &str) -> SemaOutput {
+        let out = analyze_one(source);
+        assert!(
+            out.diagnostics.is_empty(),
+            "unexpected diagnostics for {source:?}: {:?}",
+            out.diagnostics
+        );
+        out
+    }
+
+    fn codes(out: &SemaOutput) -> Vec<&'static str> {
+        out.diagnostics.iter().map(|d| d.diag.code).collect()
+    }
+
+    fn fn_item(out: &SemaOutput) -> &HirFn {
+        out.hir.modules[0]
+            .items
+            .iter()
+            .find_map(|item| match item {
+                HirItem::Fn(f) => Some(f),
+                _ => None,
+            })
+            .expect("a function item")
+    }
+
+    // -- name resolution -----------------------------------------------------
+
+    #[test]
+    fn resolves_locals_and_params() {
+        let out = assert_ok("fn main(a: Int) -> Int { let b = a; b }");
+        let tail = fn_item(&out).body.tail.as_ref().unwrap();
+        assert!(matches!(tail.kind, HirExprKind::Local(LocalId(1))));
+    }
+
+    #[test]
+    fn nested_scopes_and_shadowing() {
+        let out = assert_ok("fn main() -> Int { let x = 1; { let x = true; }; x }");
+        let tail = fn_item(&out).body.tail.as_ref().unwrap();
+        assert!(
+            matches!(tail.kind, HirExprKind::Local(LocalId(0))),
+            "the tail must resolve to the outer `x`"
+        );
+    }
+
+    #[test]
+    fn duplicate_parameter_reports_error() {
+        let out = analyze_one("fn main(a: Int, a: Bool) {}");
+        assert!(codes(&out).contains(&"E0302"));
+    }
+
+    #[test]
+    fn unresolved_identifier_reports_error() {
+        let out = analyze_one("fn main() { missing }");
+        assert!(codes(&out).contains(&"E0301"));
+    }
+
+    #[test]
+    fn duplicate_item_reports_error() {
+        let out = analyze_one("fn foo() {} fn foo() {}");
+        assert!(codes(&out).contains(&"E0302"));
+    }
+
+    #[test]
+    fn module_reference_resolves() {
+        let out = analyze_files(&[
+            (
+                "main.q",
+                "mod geometry; use geometry::area; fn main() -> Int { area(2, 3) }",
+            ),
+            ("geometry.q", "fn area(w: Int, h: Int) -> Int { w * h }"),
+        ]);
+        assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+        assert_eq!(out.hir.modules.len(), 2);
+        assert_eq!(out.hir.modules[0].imports.len(), 1);
+        assert_eq!(out.hir.modules[0].imports[0].name, "area");
+    }
+
+    #[test]
+    fn qualified_module_call_resolves_without_import() {
+        let out = analyze_files(&[
+            (
+                "main.q",
+                "mod geometry; fn main() -> Int { geometry::area(2, 3) }",
+            ),
+            ("geometry.q", "fn area(w: Int, h: Int) -> Int { w * h }"),
+        ]);
+        assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+    }
+
+    #[test]
+    fn missing_module_file_reports_error() {
+        let out = analyze_files(&[("main.q", "mod nope;")]);
+        assert!(codes(&out).contains(&"E0301"));
+    }
+
+    #[test]
+    fn module_cycle_reports_error() {
+        let out = analyze_files(&[("main.q", "mod a;"), ("a.q", "mod b;"), ("b.q", "mod a;")]);
+        assert!(codes(&out).contains(&"E0303"));
+    }
+
+    #[test]
+    fn import_of_unknown_item_reports_error() {
+        let out = analyze_files(&[
+            ("main.q", "mod geometry; use geometry::nope;"),
+            ("geometry.q", "fn area() {}"),
+        ]);
+        assert!(codes(&out).contains(&"E0301"));
+    }
+
+    // -- type checking ---------------------------------------------------------
+
+    #[test]
+    fn let_annotation_must_match() {
+        let out = analyze_one("fn main() { let x: Int = true; }");
+        assert!(codes(&out).contains(&"E0304"));
+    }
+
+    #[test]
+    fn bool_int_binary_mismatch() {
+        let out = analyze_one("fn main() -> Int { 1 + true }");
+        assert!(codes(&out).contains(&"E0307"));
+    }
+
+    #[test]
+    fn call_arity_mismatch() {
+        let out = analyze_one("fn add(a: Int, b: Int) -> Int { a + b } fn main() { add(1); }");
+        assert!(codes(&out).contains(&"E0306"));
+    }
+
+    #[test]
+    fn call_argument_type_mismatch() {
+        let out = analyze_one("fn f(a: Int) {} fn main() { f(true); }");
+        assert!(codes(&out).contains(&"E0304"));
+    }
+
+    #[test]
+    fn return_type_mismatch() {
+        let out = analyze_one("fn main() -> Int { true }");
+        assert!(codes(&out).contains(&"E0304"));
+    }
+
+    #[test]
+    fn if_branches_must_agree() {
+        let out = analyze_one("fn main() { let x = if true { 1 } else { false }; }");
+        assert!(codes(&out).contains(&"E0304"));
+    }
+
+    #[test]
+    fn if_condition_must_be_bool() {
+        let out = analyze_one("fn main() { if 1 { } }");
+        assert!(codes(&out).contains(&"E0304"));
+    }
+
+    #[test]
+    fn while_body_must_be_unit() {
+        let out = analyze_one("fn main() { while true { 1 } }");
+        assert!(codes(&out).contains(&"E0304"));
+    }
+
+    #[test]
+    fn struct_literal_checks_fields() {
+        let out = analyze_one("struct P { x: Int } fn main() { let p = P { x: true }; }");
+        assert!(codes(&out).contains(&"E0304"));
+        let out = analyze_one("struct P { x: Int } fn main() { let p = P { y: 1 }; }");
+        assert!(codes(&out).contains(&"E0301"));
+        let out = analyze_one("struct P { x: Int } fn main() { let p = P {}; }");
+        assert!(codes(&out).contains(&"E0312"));
+    }
+
+    #[test]
+    fn field_access_resolves() {
+        let out = assert_ok("struct P { x: Int } fn main(p: P) -> Int { p.x }");
+        let tail = fn_item(&out).body.tail.as_ref().unwrap();
+        let HirExprKind::Field { index, .. } = &tail.kind else {
+            panic!("expected field access");
+        };
+        assert_eq!(*index, 0);
+    }
+
+    #[test]
+    fn unknown_field_reports_error() {
+        let out = analyze_one("struct P { x: Int } fn main(p: P) -> Int { p.y }");
+        assert!(codes(&out).contains(&"E0309"));
+    }
+
+    #[test]
+    fn enum_variants_resolve() {
+        let out = assert_ok(
+            "enum Color { Red, Rgb(Int, Int, Int) } \
+             fn main() -> Color { Color::Rgb(1, 2, 3) }",
+        );
+        assert!(out.diagnostics.is_empty());
+        let out = assert_ok("enum Color { Red } fn main() -> Color { Color::Red }");
+        assert!(out.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn type_alias_expands() {
+        assert_ok("type Number = Int; fn main() -> Number { 1 }");
+    }
+
+    #[test]
+    fn cyclic_alias_reports_error() {
+        let out = analyze_one("type A = B; type B = A;");
+        assert!(codes(&out).contains(&"E0303"));
+    }
+
+    #[test]
+    fn duplicate_struct_field_reports_error() {
+        let out = analyze_one("struct P { x: Int, x: Bool }");
+        assert!(codes(&out).contains(&"E0302"));
+    }
+
+    #[test]
+    fn const_initializer_checks() {
+        let out = analyze_one("const A: Int = true;");
+        assert!(codes(&out).contains(&"E0304"));
+    }
+
+    #[test]
+    fn contract_requires_bool() {
+        let out = analyze_one("fn f(x: Int) -> Int requires x ensures result > x { x }");
+        assert!(codes(&out).contains(&"E0304"));
+    }
+
+    #[test]
+    fn contract_ensures_sees_result() {
+        assert_ok("fn f(x: Int) -> Int ensures result > x { x + 1 }");
+    }
+
+    // -- error recovery and unsupported constructs ------------------------------
+
+    #[test]
+    fn match_is_unsupported() {
+        let out = analyze_one("fn main() { match 1 { _ => 2 } }");
+        assert!(codes(&out).contains(&"E0310"));
+    }
+
+    #[test]
+    fn generics_are_unsupported_without_cascade() {
+        let out = analyze_one("fn identity<T>(x: T) -> T { x }");
+        assert!(codes(&out).contains(&"E0310"));
+        assert_eq!(
+            codes(&out).iter().filter(|code| **code == "E0301").count(),
+            0,
+            "T must not produce unresolved-name errors: {:?}",
+            out.diagnostics
+        );
+    }
+
+    #[test]
+    fn theorem_warns() {
+        let out = analyze_one("theorem refl(a: Int): a == a { reflexivity; }");
+        assert!(codes(&out).contains(&"W0301"));
+    }
+
+    #[test]
+    fn break_outside_loop_reports_error() {
+        let out = analyze_one("fn main() { break; }");
+        assert!(codes(&out).contains(&"E0311"));
+    }
+
+    #[test]
+    fn unresolved_name_does_not_cascade() {
+        let out = analyze_one("fn main() -> Int { missing + 1 }");
+        assert_eq!(out.diagnostics.len(), 1, "{:?}", out.diagnostics);
+    }
+
+    #[test]
+    fn hir_preserves_spans() {
+        let src = "fn main() -> Int { 1 + 2 }";
+        let out = assert_ok(src);
+        let tail = fn_item(&out).body.tail.as_ref().unwrap();
+        assert_eq!(&src[tail.span.range()], "1 + 2");
+    }
+
+    #[test]
+    fn multiple_independent_errors_are_reported() {
+        let out = analyze_one("fn main() { let a: Int = true; let b = missing; let c: Bool = 1; }");
+        assert_eq!(out.diagnostics.len(), 3, "{:?}", out.diagnostics);
+    }
+}

@@ -1,0 +1,27 @@
+== hir ==
+(program
+  (module id=0 name="main" path="main.q"
+    (fn @1:1-9:2 def=0 name="main" ret=Int
+      (params)
+      (locals
+        (local @2:9-2:10 id=0 name="x" mutable=false type=Int)
+        (local @4:13-4:14 id=1 name="x" mutable=false type=Bool)
+        (local @5:13-5:14 id=2 name="y" mutable=false type=Bool)
+        (local @7:9-7:10 id=3 name="x" mutable=false type=Int))
+      (block @1:18-9:2 type=Int
+        (let @2:5-2:15 local=0 name="x" mutable=false type=Int
+          (int @2:13-2:14 type=Int value=1))
+        (expr-stmt
+          (block @3:5-6:6 type=Unit
+            (let @4:9-4:22 local=1 name="x" mutable=false type=Bool
+              (bool @4:17-4:21 type=Bool value=true))
+            (let @5:9-5:19 local=2 name="y" mutable=false type=Bool
+              (local @5:17-5:18 type=Bool id=1))))
+        (let @7:5-7:15 local=3 name="x" mutable=false type=Int
+          (int @7:13-7:14 type=Int value=2))
+        (tail
+          (local @8:5-8:6 type=Int id=3))))))
+== defs ==
+0 Fn "main" module=0 @1:1-9:2
+
+== diagnostics ==
