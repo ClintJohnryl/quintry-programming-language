@@ -298,3 +298,12 @@ Conservative restrictions: no points-to analysis across calls (reference
 parameters are assumed not to alias), reads do not conflict with mutable
 loans, no reborrowing, no lifetime inference. M8.3 will refine expiry with
 richer control-flow analysis.
+
+M8.3 refines this model: reference parameters enter functions with
+*symbolic* loan sources, per-function summaries record which parameters
+returned references may derive from (computed by a monotone fixed point over
+the call graph, so recursion is handled), and returning a reference to a
+function-local value is rejected (`E0915`). Explicit reborrowing is not
+expressible without a dereference operator, and implicit call-site reborrows
+are unobservable while references are `Copy` and cannot be accessed through,
+so no parent/child loan model exists yet.

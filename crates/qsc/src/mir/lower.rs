@@ -424,12 +424,24 @@ impl Lowerer<'_> {
                     );
                     return;
                 }
-                let callee_local = self.lower_expr(builder, callee);
+                // Direct function references stay direct operands: this keeps
+                // the call target explicit for analysis (and saves a local).
+                let callee_operand = match &callee.kind {
+                    HirExprKind::Item { def, .. }
+                        if matches!(self.hir.defs[def.0 as usize].kind, DefKind::Fn) =>
+                    {
+                        Operand::Const(ConstValue::Fn(self.fn_map[def]))
+                    }
+                    _ => {
+                        let callee_local = self.lower_expr(builder, callee);
+                        Operand::Move(Place::local(callee_local))
+                    }
+                };
                 let args = self.lower_operands(builder, args);
                 builder.assign(
                     Place::local(dest),
                     Rvalue::Call {
-                        callee: Operand::Move(Place::local(callee_local)),
+                        callee: callee_operand,
                         args,
                     },
                     expr.span,

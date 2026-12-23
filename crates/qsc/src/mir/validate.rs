@@ -704,13 +704,27 @@ mod tests {
         for function in &mut program.functions {
             for block in &mut function.blocks {
                 for statement in &mut block.statements {
-                    if let StatementKind::Assign(
-                        _,
-                        Rvalue::Use(Operand::Const(ConstValue::Fn(id))),
-                    ) = &mut statement.kind
-                    {
-                        *id = FnId(999);
-                        found = true;
+                    match &mut statement.kind {
+                        // Direct callee (preferred lowering shape).
+                        StatementKind::Assign(
+                            _,
+                            Rvalue::Call {
+                                callee: Operand::Const(ConstValue::Fn(id)),
+                                ..
+                            },
+                        ) => {
+                            *id = FnId(999);
+                            found = true;
+                        }
+                        // Callee passed through a temporary.
+                        StatementKind::Assign(
+                            _,
+                            Rvalue::Use(Operand::Const(ConstValue::Fn(id))),
+                        ) => {
+                            *id = FnId(999);
+                            found = true;
+                        }
+                        _ => {}
                     }
                 }
             }

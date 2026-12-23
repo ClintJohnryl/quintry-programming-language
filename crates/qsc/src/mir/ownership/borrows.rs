@@ -16,6 +16,26 @@
 //! conservative NLL-style approximation: loans expire at the last use of the
 //! references that carry them, not at statement counts or lexical scope.
 //!
+//! # Loan sources and interprocedural summaries
+//!
+//! Reference parameters enter a function with *symbolic* loan sources
+//! (`Param(i)`): the actual loan lives in the caller and cannot be inspected
+//! here. A per-function summary records which parameter indices returned
+//! references may derive from. Summaries are computed by a monotone fixed
+//! point over the call graph (initialized conservatively to "every reference
+//! parameter may be returned"), which also handles mutual recursion.
+//! Returning a reference that carries a concrete function-local loan is
+//! rejected as dangling (`E0915`).
+//!
+//! # Reborrowing
+//!
+//! Explicit reborrows (`&*r`, `&mut *r`) cannot be written: Quintry has no
+//! dereference operator. Implicit call-site reborrows are unobservable while
+//! references are `Copy` and cannot be accessed through: a call is a single
+//! statement, and the parent loan's region already covers it. A parent/child
+//! loan model would therefore be speculative complexity without testable
+//! semantics, so it is deferred to the milestone that introduces dereference.
+//!
 //! # Conflict rules
 //!
 //! At each access (borrow creation, move, write) against the live loans that
@@ -49,8 +69,8 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 
 use crate::diag::Span;
 use crate::mir::{
-    BlockId, LocalId, MirFn, MirProgram, Operand, Place, Projection, Rvalue, Statement,
-    StatementKind, Terminator, TerminatorKind,
+    BlockId, ConstValue, LocalId, MirFn, MirProgram, MirType, Operand, Place, Projection, Rvalue,
+    Statement, StatementKind, Terminator, TerminatorKind,
 };
 
 use super::OwnershipError;
@@ -78,24 +98,43 @@ pub struct Loan {
 
 /// Runs borrow checking over every function of the program.
 pub fn check_borrows(program: &MirProgram) -> Vec<OwnershipError> {
+    let summaries = compute_summaries(program);
     let mut errors = Vec::new();
     for function in &program.functions {
-        errors.extend(analyze_function(program, function));
+        errors.extend(analyze_function(program, function, &summaries));
     }
     errors
 }
 
-/// Which loans a local may hold.
-type RefMap = HashMap<LocalId, BTreeSet<LoanId>>;
+/// Where a reference may have come from.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum LoanSource {
+    /// A loan that lives in the caller, passed as a reference parameter.
+    Param(u32),
+    /// A loan created in this function.
+    Loan(LoanId),
+}
 
-fn analyze_function(program: &MirProgram, function: &MirFn) -> Vec<OwnershipError> {
+/// What a function may do with its reference parameters. Computed
+/// conservatively and deterministically.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FnSummary {
+    /// Parameter indices (positions in `MirFn::params`) whose loans may be
+    /// returned by this function.
+    pub returned_params: BTreeSet<u32>,
+}
+
+/// Which loans a local may hold.
+type RefMap = HashMap<LocalId, BTreeSet<LoanSource>>;
+
+fn analyze_function(
+    program: &MirProgram,
+    function: &MirFn,
+    summaries: &[FnSummary],
+) -> Vec<OwnershipError> {
     let (loans, loan_at) = discover_loans(function);
-    if loans.is_empty() {
-        return Vec::new();
-    }
-    let reference_in = reference_flow(function, &loan_at);
-    let (live_in, live_out) = liveness(function);
-    let _ = live_in;
+    let reference_in = reference_flow(program, function, &loan_at, summaries);
+    let (_, live_out) = liveness(function);
 
     let mut errors = Vec::new();
     for (block_index, block) in function.blocks.iter().enumerate() {
@@ -113,10 +152,156 @@ fn analyze_function(program: &MirProgram, function: &MirFn) -> Vec<OwnershipErro
                 statement,
                 &mut state,
                 &loan_at,
+                summaries,
             );
+        }
+        // Dangling reference returns: a returned reference must not carry a
+        // loan created in this function.
+        if let TerminatorKind::Return(Some(Operand::Copy(place) | Operand::Move(place))) =
+            &block.terminator.kind
+        {
+            let sources = state.get(&place.local).cloned().unwrap_or_default();
+            if let Some(LoanSource::Loan(loan_id)) = sources
+                .iter()
+                .find(|source| matches!(source, LoanSource::Loan(_)))
+            {
+                let loan = &loans[loan_id.0 as usize];
+                errors.push(error(
+                    function,
+                    "E0915",
+                    "cannot return a reference to a local value".to_string(),
+                    block.terminator.span,
+                    loan,
+                ));
+            }
         }
     }
     errors
+}
+
+/// Computes reference-parameter summaries by a monotone fixed point over the
+/// call graph. Starts from the conservative top ("every reference parameter
+/// may be returned") and shrinks until stable, which also terminates for
+/// recursive and mutually recursive functions.
+fn compute_summaries(program: &MirProgram) -> Vec<FnSummary> {
+    let mut summaries: Vec<FnSummary> = program
+        .functions
+        .iter()
+        .map(|function| FnSummary {
+            returned_params: reference_param_indices(program, function)
+                .into_iter()
+                .collect(),
+        })
+        .collect();
+
+    let bound: usize = summaries
+        .iter()
+        .map(|summary| summary.returned_params.len())
+        .sum::<usize>()
+        + 1;
+    for _ in 0..bound {
+        let mut changed = false;
+        for (index, function) in program.functions.iter().enumerate() {
+            let summary = summarize_function(program, function, &summaries);
+            if summary != summaries[index] {
+                summaries[index] = summary;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    summaries
+}
+
+/// The summary of one function given the current callee summaries.
+fn summarize_function(
+    program: &MirProgram,
+    function: &MirFn,
+    summaries: &[FnSummary],
+) -> FnSummary {
+    let (_, loan_at) = discover_loans(function);
+    let reference_in = reference_flow(program, function, &loan_at, summaries);
+    let mut returned_params = BTreeSet::new();
+    for (block_index, block) in function.blocks.iter().enumerate() {
+        let Some(state) = &reference_in[block_index] else {
+            continue;
+        };
+        // Replay the block to reach the terminator's state.
+        let mut state = state.clone();
+        for (statement_index, statement) in block.statements.iter().enumerate() {
+            transfer_statement(
+                block_index,
+                statement_index,
+                statement,
+                &mut state,
+                &loan_at,
+                summaries,
+            );
+        }
+        if let TerminatorKind::Return(Some(Operand::Copy(place) | Operand::Move(place))) =
+            &block.terminator.kind
+            && let Some(sources) = state.get(&place.local)
+        {
+            for source in sources {
+                if let LoanSource::Param(index) = source {
+                    returned_params.insert(*index);
+                }
+            }
+        }
+    }
+    FnSummary { returned_params }
+}
+
+/// Indices (into `MirFn::params`) of parameters whose type contains a
+/// reference.
+fn reference_param_indices(program: &MirProgram, function: &MirFn) -> Vec<u32> {
+    let mut indices = Vec::new();
+    for (index, param) in function.params.iter().enumerate() {
+        let ty = &function.locals[param.0 as usize].ty;
+        if contains_reference(program, ty, &mut Vec::new()) {
+            indices.push(index as u32);
+        }
+    }
+    indices
+}
+
+fn contains_reference(program: &MirProgram, ty: &MirType, visiting: &mut Vec<u32>) -> bool {
+    match ty {
+        MirType::Ref { .. } => true,
+        MirType::Tuple(elems) => elems
+            .iter()
+            .any(|elem| contains_reference(program, elem, visiting)),
+        MirType::Fn { params, ret } => {
+            params
+                .iter()
+                .any(|param| contains_reference(program, param, visiting))
+                || contains_reference(program, ret, visiting)
+        }
+        MirType::Adt(adt) => {
+            if visiting.contains(&adt.0) {
+                return false;
+            }
+            visiting.push(adt.0);
+            let info = &program.adts[adt.0 as usize];
+            let result = match info.kind {
+                crate::mir::AdtKind::Struct => info
+                    .fields
+                    .iter()
+                    .any(|field| contains_reference(program, field, visiting)),
+                crate::mir::AdtKind::Enum => info.variants.iter().any(|variant| {
+                    variant
+                        .fields
+                        .iter()
+                        .any(|field| contains_reference(program, field, visiting))
+                }),
+            };
+            visiting.pop();
+            result
+        }
+        _ => false,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -153,12 +338,14 @@ fn discover_loans(function: &MirFn) -> (Vec<Loan>, HashMap<(usize, usize), LoanI
 // ---------------------------------------------------------------------------
 
 fn reference_flow(
+    program: &MirProgram,
     function: &MirFn,
     loan_at: &HashMap<(usize, usize), LoanId>,
+    summaries: &[FnSummary],
 ) -> Vec<Option<RefMap>> {
     let block_count = function.blocks.len();
     let mut input: Vec<Option<RefMap>> = vec![None; block_count];
-    input[0] = Some(HashMap::new());
+    input[0] = Some(initial_refs(program, function));
     let mut output: Vec<Option<RefMap>> = vec![None; block_count];
     let mut queue: VecDeque<BlockId> = VecDeque::from([BlockId(0)]);
     let mut iterations = 0usize;
@@ -183,6 +370,7 @@ fn reference_flow(
                 statement,
                 &mut out_state,
                 loan_at,
+                summaries,
             );
         }
         if output[block.0 as usize].as_ref() == Some(&out_state) {
@@ -214,15 +402,33 @@ fn join_ref_maps(left: &RefMap, right: &RefMap) -> RefMap {
     result
 }
 
+/// State at function entry: reference parameters hold symbolic loans.
+fn initial_refs(program: &MirProgram, function: &MirFn) -> RefMap {
+    let mut refs = HashMap::new();
+    for index in reference_param_indices(program, function) {
+        let param = function.params[index as usize];
+        refs.insert(param, BTreeSet::from([LoanSource::Param(index)]));
+    }
+    refs
+}
+
 fn transfer_statement(
     block_index: usize,
     statement_index: usize,
     statement: &Statement,
     state: &mut RefMap,
     loan_at: &HashMap<(usize, usize), LoanId>,
+    summaries: &[FnSummary],
 ) {
     let StatementKind::Assign(place, rvalue) = &statement.kind;
-    let incoming = rvalue_refs(rvalue, state, loan_at, block_index, statement_index);
+    let incoming = rvalue_refs(
+        rvalue,
+        state,
+        loan_at,
+        block_index,
+        statement_index,
+        summaries,
+    );
     if place.projection.is_empty() {
         state.insert(place.local, incoming);
     } else {
@@ -237,26 +443,45 @@ fn rvalue_refs(
     loan_at: &HashMap<(usize, usize), LoanId>,
     block_index: usize,
     statement_index: usize,
-) -> BTreeSet<LoanId> {
+    summaries: &[FnSummary],
+) -> BTreeSet<LoanSource> {
     match rvalue {
         Rvalue::Ref { .. } => loan_at
             .get(&(block_index, statement_index))
-            .map(|id| BTreeSet::from([*id]))
+            .map(|id| BTreeSet::from([LoanSource::Loan(*id)]))
             .unwrap_or_default(),
         Rvalue::Use(operand) => operand_refs(operand, state),
         Rvalue::Aggregate(_, operands) => operands
             .iter()
             .flat_map(|operand| operand_refs(operand, state))
             .collect(),
-        Rvalue::Call { callee, args } => std::iter::once(callee)
-            .chain(args.iter())
-            .flat_map(|operand| operand_refs(operand, state))
-            .collect(),
+        Rvalue::Call { callee, args } => {
+            // A returned reference may derive only from the parameters the
+            // callee's summary lists. Without a summary (indirect call),
+            // assume any argument may be returned.
+            if let Operand::Const(ConstValue::Fn(id)) = callee
+                && let Some(summary) = summaries.get(id.0 as usize)
+            {
+                summary
+                    .returned_params
+                    .iter()
+                    .flat_map(|index| {
+                        args.get(*index as usize)
+                            .map(|arg| operand_refs(arg, state))
+                            .unwrap_or_default()
+                    })
+                    .collect()
+            } else {
+                args.iter()
+                    .flat_map(|arg| operand_refs(arg, state))
+                    .collect()
+            }
+        }
         Rvalue::Binary(..) | Rvalue::Unary(..) | Rvalue::Discriminant(_) => BTreeSet::new(),
     }
 }
 
-fn operand_refs(operand: &Operand, state: &RefMap) -> BTreeSet<LoanId> {
+fn operand_refs(operand: &Operand, state: &RefMap) -> BTreeSet<LoanSource> {
     match operand {
         Operand::Copy(place) | Operand::Move(place) => {
             state.get(&place.local).cloned().unwrap_or_default()
@@ -382,8 +607,12 @@ fn terminator_uses(terminator: &Terminator) -> BTreeSet<LocalId> {
 fn active_loans(live: &BTreeSet<LocalId>, references: &RefMap) -> BTreeSet<LoanId> {
     let mut active = BTreeSet::new();
     for local in live {
-        if let Some(loans) = references.get(local) {
-            active.extend(loans.iter().copied());
+        if let Some(sources) = references.get(local) {
+            for source in sources {
+                if let LoanSource::Loan(id) = source {
+                    active.insert(*id);
+                }
+            }
         }
     }
     active
@@ -830,5 +1059,152 @@ mod tests {
     fn reference_parameters_do_not_conflict_internally() {
         // Documented limitation: no points-to analysis across calls.
         assert!(borrow_errors("fn f(a: &mut Int, b: &Int) -> Int { 1 }").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod nll_and_summary_tests {
+    use crate::test_support::borrow_errors;
+
+    fn has_code(source: &str, code: &str) -> bool {
+        borrow_errors(source).iter().any(|error| error.code == code)
+    }
+
+    // -- loan regions (NLL) ----------------------------------------------------
+
+    #[test]
+    fn loans_surviving_a_branch_conflict_after_it() {
+        assert!(has_code(
+            "fn main() -> Int { \
+                 let mut value = 10; \
+                 let a = &value; \
+                 if true { a; }; \
+                 value = 20; \
+                 a; 1 }",
+            "E0914"
+        ));
+    }
+
+    #[test]
+    fn loans_surviving_loop_backedges_conflict_after_the_loop() {
+        assert!(has_code(
+            "fn main() -> Int { \
+                 let mut value = 10; \
+                 let a = &value; \
+                 while false { a; }; \
+                 value = 20; \
+                 a; 1 }",
+            "E0914"
+        ));
+    }
+
+    #[test]
+    fn references_copied_between_locals_keep_the_loan() {
+        assert!(has_code(
+            "fn main() -> Int { \
+                 let mut value = 10; \
+                 let a = &value; \
+                 let b = a; \
+                 value = 20; \
+                 b; 1 }",
+            "E0914"
+        ));
+    }
+
+    #[test]
+    fn reassigned_reference_releases_the_old_loan() {
+        assert!(
+            borrow_errors(
+                "fn main() -> Int { \
+                     let mut value = 10; \
+                     let other = 20; \
+                     let mut a = &value; \
+                     a = &other; \
+                     value = 30; \
+                     a; 1 }"
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn conditional_reference_propagation() {
+        assert!(has_code(
+            "fn main() -> Int { \
+                 let mut value = 10; \
+                 let other = 20; \
+                 let mut a = &value; \
+                 if true { a = &other; }; \
+                 value = 30; \
+                 a; 1 }",
+            "E0914"
+        ));
+    }
+
+    // -- interprocedural summaries ------------------------------------------------
+
+    #[test]
+    fn returned_reference_derives_from_the_right_parameter() {
+        // `first` returns only its first parameter, so `y`'s loan is not
+        // prolonged by `r`.
+        assert!(
+            borrow_errors(
+                "fn first(a: &Int, b: &Int) -> &Int { a } \
+                 fn main() -> Int { \
+                     let mut y = 2; \
+                     let x = 1; \
+                     let r = first(&x, &y); \
+                     y = 3; \
+                     r; 1 }"
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn returned_reference_from_second_parameter_keeps_that_loan() {
+        assert!(has_code(
+            "fn second(a: &Int, b: &Int) -> &Int { b } \
+             fn main() -> Int { \
+                 let mut y = 2; \
+                 let x = 1; \
+                 let r = second(&x, &y); \
+                 y = 3; \
+                 r; 1 }",
+            "E0914"
+        ));
+    }
+
+    #[test]
+    fn returning_reference_to_local_is_rejected() {
+        assert!(has_code("fn bad(x: Int) -> &Int { &x }", "E0915"));
+        assert!(has_code("fn bad() -> &Int { let y = 1; &y }", "E0915"));
+    }
+
+    #[test]
+    fn returning_a_parameter_reference_is_allowed() {
+        assert!(borrow_errors("fn id(x: &Int) -> &Int { x }").is_empty());
+    }
+
+    #[test]
+    fn aliasing_arguments_are_rejected() {
+        assert!(has_code(
+            "fn both(a: &mut Int, b: &Int) -> Int { 1 } \
+             fn main() -> Int { let mut x = 1; both(&mut x, &x) }",
+            "E0911"
+        ));
+    }
+
+    #[test]
+    fn recursive_summary_converges() {
+        // Both parameters flow through the recursion; the summary is the
+        // fixed point union.
+        assert!(
+            borrow_errors(
+                "fn choose(n: Int, a: &Int, b: &Int) -> &Int { \
+                     if n == 0 { a } else { choose(n - 1, b, a) } }"
+            )
+            .is_empty()
+        );
     }
 }

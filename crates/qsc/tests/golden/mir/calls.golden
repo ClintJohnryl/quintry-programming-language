@@ -6,15 +6,13 @@ fn 0 fib(_1: Int) -> Int {
     let _3: Int;
     let _4: Int;
     let _5: Int;
-    let _6: fn(Int) -> Int;
+    let _6: Int;
     let _7: Int;
     let _8: Int;
     let _9: Int;
     let _10: Int;
-    let _11: fn(Int) -> Int;
+    let _11: Int;
     let _12: Int;
-    let _13: Int;
-    let _14: Int;
 
     block 0 {
         _3 = copy _1;
@@ -29,17 +27,15 @@ fn 0 fib(_1: Int) -> Int {
     }
 
     block 2 {
-        _6 = const fn 0;
-        _8 = copy _1;
-        _9 = const 1;
-        _7 = move _8 - move _9;
-        _5 = call move _6(move _7);
-        _11 = const fn 0;
-        _13 = copy _1;
-        _14 = const 2;
-        _12 = move _13 - move _14;
-        _10 = call move _11(move _12);
-        _0 = move _5 + move _10;
+        _7 = copy _1;
+        _8 = const 1;
+        _6 = move _7 - move _8;
+        _5 = call const fn 0(move _6);
+        _11 = copy _1;
+        _12 = const 2;
+        _10 = move _11 - move _12;
+        _9 = call const fn 0(move _10);
+        _0 = move _5 + move _9;
         goto -> block 3;
     }
 
@@ -50,13 +46,11 @@ fn 0 fib(_1: Int) -> Int {
 
 fn 1 main() -> Int {
     let _0: Int;
-    let _1: fn(Int) -> Int;
-    let _2: Int;
+    let _1: Int;
 
     block 0 {
-        _1 = const fn 0;
-        _2 = const 10;
-        _0 = call move _1(move _2);
+        _1 = const 10;
+        _0 = call const fn 0(move _1);
         return move _0;
     }
 }
