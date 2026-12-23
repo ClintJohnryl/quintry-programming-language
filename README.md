@@ -20,6 +20,7 @@ Guiding principle:
 
 - [Engineering specification](docs/SPEC.md)
 - [Grammar v0.1](docs/GRAMMAR.md)
+- [Native representation](docs/REPRESENTATION.md)
 - [Implementation plan](docs/PLAN.md)
 - [Design sketch](docs/DESIGN.md)
 

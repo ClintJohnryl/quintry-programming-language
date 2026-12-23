@@ -4,22 +4,23 @@
 //! reference; this backend must agree with it, and differential tests enforce
 //! that.
 //!
-//! # Supported subset (M5)
+//! # Supported subset (M6.5)
 //!
-//! - `Int` (i64), `Bool` (i8, 0/1), `Unit` (no machine value)
-//! - function references and references as opaque pointer-sized values
-//! - arithmetic, comparisons, boolean logic, unary `-`/`!`
-//! - locals, calls, returns, conditional and unconditional branches
+//! - Scalars: `Int` (i64), `Bool` (i8, 0/1), `Unit`, function references and
+//!   references as opaque pointer-sized values.
+//! - Aggregates: tuples, structs and enums (including generic instances after
+//!   monomorphization) with the layout documented in
+//!   `docs/REPRESENTATION.md`.
 //!
-//! `Text`, tuples, structs and enums have no established native runtime
-//! representation yet and are rejected with a structured error, never
-//! miscompiled.
+//! `Text` has no native runtime representation yet and is rejected with a
+//! structured error, never miscompiled.
 //!
 //! # Internal calling convention (not a stable external guarantee)
 //!
 //! SystemV on x86-64 Linux: scalars are passed directly, `Unit` occupies no
-//! machine slot, and functions return one scalar (or nothing). This ABI is
-//! internal to the compiler and may change freely.
+//! machine slot, aggregates are passed by pointer, and aggregate returns use
+//! a hidden `sret` pointer as the first parameter. This ABI is internal to the
+//! compiler and may change freely.
 //!
 //! # Runtime errors
 //!
@@ -31,7 +32,8 @@
 
 use cranelift_codegen::Context;
 use cranelift_codegen::ir::{
-    self, AbiParam, Block, InstBuilder, Signature, TrapCode, Type, Value, condcodes::IntCC, types,
+    self, AbiParam, Block, InstBuilder, MemFlagsData, Signature, StackSlot, StackSlotData,
+    StackSlotKind, TrapCode, Type, Value, condcodes::IntCC, types,
 };
 use cranelift_codegen::isa::CallConv;
 use cranelift_codegen::settings::{self, Configurable};
@@ -41,10 +43,11 @@ use cranelift_module::{FuncId, Linkage, Module, default_libcall_names};
 
 use crate::diag::Span;
 use crate::mir::interp::{RuntimeError, RuntimeErrorKind, Value as RuntimeValue};
+use crate::mir::layout::{self, Layout};
 use crate::mir::validate::ValidatedProgram;
 use crate::mir::{
-    BinOp, BlockId, ConstValue, FnId, MirFn, MirProgram, MirType, Operand, Place, Rvalue,
-    Statement, StatementKind, Terminator, TerminatorKind, UnOp,
+    AdtKind, AggregateKind, BinOp, BlockId, ConstValue, FnId, LocalId, MirFn, MirProgram, MirType,
+    Operand, Place, Projection, Rvalue, Statement, StatementKind, Terminator, TerminatorKind, UnOp,
 };
 
 use super::CodegenError;
@@ -118,6 +121,9 @@ impl CompiledProgram {
         let kind = match error.code {
             runtime::ERROR_DIVISION_BY_ZERO => RuntimeErrorKind::DivisionByZero,
             runtime::ERROR_OVERFLOW => RuntimeErrorKind::Overflow,
+            runtime::ERROR_INVALID_INSTRUCTION => {
+                RuntimeErrorKind::InvalidInstruction("invalid downcast in native code".to_string())
+            }
             other => RuntimeErrorKind::InvalidInstruction(format!(
                 "unknown native runtime error code {other}"
             )),
@@ -379,7 +385,7 @@ impl Backend {
                 .map(|param| function.locals[param.0 as usize].ty.clone())
                 .collect();
             let name = format!("quintry_fn_{index}");
-            match make_signature(self.call_conv, self.pointer, &params, &function.ret_ty) {
+            match abi_signature(mir, self.call_conv, self.pointer, &params, &function.ret_ty) {
                 Ok(signature) => {
                     match self
                         .module
@@ -480,55 +486,60 @@ fn declare_runtime(
 // Type mapping and signatures
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum MachineType {
-    Value(Type),
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum AbiType {
+    /// Passed directly in a register (or as an SSA value).
+    Scalar(Type),
+    /// Passed indirectly: by pointer as an argument, through `sret` as a
+    /// return value, and stored in memory as a local.
+    Aggregate(Layout),
     /// `Unit`/`Never`: no machine value.
     Nothing,
-    Unsupported,
 }
 
-fn machine_type(pointer: Type, ty: &MirType) -> MachineType {
+fn abi_type(program: &MirProgram, pointer: Type, ty: &MirType) -> Result<AbiType, CodegenError> {
     match ty {
-        MirType::Int => MachineType::Value(types::I64),
-        MirType::Bool => MachineType::Value(types::I8),
-        MirType::Unit | MirType::Never => MachineType::Nothing,
+        MirType::Int => Ok(AbiType::Scalar(types::I64)),
+        MirType::Bool => Ok(AbiType::Scalar(types::I8)),
+        MirType::Unit | MirType::Never => Ok(AbiType::Nothing),
         // References are opaque pointers until borrow checking defines more.
-        MirType::Fn { .. } | MirType::Ref { .. } => MachineType::Value(pointer),
-        MirType::Text | MirType::Tuple(_) | MirType::Adt(_) | MirType::Error => {
-            MachineType::Unsupported
-        }
+        MirType::Fn { .. } | MirType::Ref { .. } => Ok(AbiType::Scalar(pointer)),
+        MirType::Tuple(_) | MirType::Adt(_) => layout::layout_of(program, ty)
+            .map(AbiType::Aggregate)
+            .map_err(|error| CodegenError::new(None, error.message)),
+        MirType::Text => Err(CodegenError::new(
+            None,
+            "`Text` is not supported by the Cranelift backend yet",
+        )),
+        MirType::Error => Err(CodegenError::new(
+            None,
+            "cannot generate code for an erroneous type",
+        )),
     }
 }
 
-fn make_signature(
+fn abi_signature(
+    program: &MirProgram,
     call_conv: CallConv,
     pointer: Type,
     params: &[MirType],
     ret: &MirType,
 ) -> Result<Signature, CodegenError> {
     let mut signature = Signature::new(call_conv);
+    let ret_abi = abi_type(program, pointer, ret)?;
+    if matches!(ret_abi, AbiType::Aggregate(_)) {
+        // Hidden return pointer, first parameter.
+        signature.params.push(AbiParam::new(pointer));
+    }
     for param in params {
-        match machine_type(pointer, param) {
-            MachineType::Value(ty) => signature.params.push(AbiParam::new(ty)),
-            MachineType::Nothing => {}
-            MachineType::Unsupported => {
-                return Err(CodegenError::new(
-                    None,
-                    "a parameter type is not supported by the Cranelift backend yet",
-                ));
-            }
+        match abi_type(program, pointer, param)? {
+            AbiType::Scalar(ty) => signature.params.push(AbiParam::new(ty)),
+            AbiType::Aggregate(_) => signature.params.push(AbiParam::new(pointer)),
+            AbiType::Nothing => {}
         }
     }
-    match machine_type(pointer, ret) {
-        MachineType::Value(ty) => signature.returns.push(AbiParam::new(ty)),
-        MachineType::Nothing => {}
-        MachineType::Unsupported => {
-            return Err(CodegenError::new(
-                None,
-                "the return type is not supported by the Cranelift backend yet",
-            ));
-        }
+    if let AbiType::Scalar(ty) = ret_abi {
+        signature.returns.push(AbiParam::new(ty));
     }
     Ok(signature)
 }
@@ -563,7 +574,7 @@ fn translate_function(
         pointer,
         call_conv,
         blocks: Vec::new(),
-        vars: Vec::new(),
+        storage: Vec::new(),
         error_return,
         errors: Vec::new(),
     };
@@ -581,9 +592,22 @@ struct Translation<'a, 'b, 'c> {
     pointer: Type,
     call_conv: CallConv,
     blocks: Vec<Block>,
-    vars: Vec<Option<Variable>>,
+    storage: Vec<LocalStorage>,
     error_return: Block,
     errors: Vec<CodegenError>,
+}
+
+/// Where a MIR local lives.
+#[derive(Clone, Copy)]
+enum LocalStorage {
+    /// `Unit`/`Never`: no storage.
+    None,
+    /// Scalar in an SSA variable.
+    Scalar(Variable),
+    /// Aggregate stored in a stack slot.
+    Slot(StackSlot),
+    /// Aggregate address held in an SSA variable (parameters, sret place).
+    Pointer(Variable),
 }
 
 impl Translation<'_, '_, '_> {
@@ -601,24 +625,31 @@ impl Translation<'_, '_, '_> {
             self.blocks.push(self.builder.create_block());
         }
 
-        // One SSA variable per supported local.
+        // Storage for every local: scalars in SSA variables, aggregates in
+        // stack slots (parameters and the sret place are pointers instead).
         for index in 0..self.function.locals.len() {
             let ty = self.function.locals[index].ty.clone();
             let span = self.function.locals[index].span;
-            match machine_type(self.pointer, &ty) {
-                MachineType::Value(machine) => {
-                    let var = self.builder.declare_var(machine);
-                    self.vars.push(Some(var));
+            let storage = match abi_type(self.program, self.pointer, &ty) {
+                Ok(AbiType::Scalar(machine)) => {
+                    LocalStorage::Scalar(self.builder.declare_var(machine))
                 }
-                MachineType::Nothing => self.vars.push(None),
-                MachineType::Unsupported => {
-                    self.error(
-                        span,
-                        "this type is not supported by the Cranelift backend yet",
-                    );
-                    self.vars.push(None);
+                Ok(AbiType::Aggregate(layout)) => {
+                    let is_parameter = (index == 0 && self.is_aggregate_return())
+                        || self.function.params.contains(&LocalId(index as u32));
+                    if is_parameter {
+                        LocalStorage::Pointer(self.builder.declare_var(self.pointer))
+                    } else {
+                        LocalStorage::Slot(self.create_aggregate_slot(&layout))
+                    }
                 }
-            }
+                Ok(AbiType::Nothing) => LocalStorage::None,
+                Err(error) => {
+                    self.error(span, error.message);
+                    LocalStorage::None
+                }
+            };
+            self.storage.push(storage);
         }
 
         let entry = self.blocks[0];
@@ -629,16 +660,16 @@ impl Translation<'_, '_, '_> {
             self.builder.switch_to_block(block);
 
             if block_index == 0 {
-                // Zero-initialize every local. MIR can read uninitialized
+                // Zero-initialize scalar locals. MIR can read uninitialized
                 // locals in unreachable blocks, and Cranelift's SSA
                 // construction requires a dominating definition; unreachable
                 // values are never observed.
-                for index in 0..self.vars.len() {
-                    let Some(var) = self.vars[index] else {
+                for index in 0..self.storage.len() {
+                    let LocalStorage::Scalar(var) = self.storage[index] else {
                         continue;
                     };
-                    let MachineType::Value(machine) =
-                        machine_type(self.pointer, &self.function.locals[index].ty)
+                    let Ok(AbiType::Scalar(machine)) =
+                        abi_type(self.program, self.pointer, &self.function.locals[index].ty)
                     else {
                         continue;
                     };
@@ -649,13 +680,28 @@ impl Translation<'_, '_, '_> {
                 // Bind parameters from the entry block's machine parameters.
                 let entry_params = self.builder.block_params(entry).to_vec();
                 let mut machine_index = 0;
+                if self.is_aggregate_return() {
+                    if let LocalStorage::Pointer(var) = self.storage[0] {
+                        self.builder.def_var(var, entry_params[0]);
+                    }
+                    machine_index = 1;
+                }
                 for param in &self.function.params {
                     let ty = self.function.locals[param.0 as usize].ty.clone();
-                    if let MachineType::Value(_) = machine_type(self.pointer, &ty) {
-                        if let Some(var) = self.vars[param.0 as usize] {
-                            self.builder.def_var(var, entry_params[machine_index]);
+                    match abi_type(self.program, self.pointer, &ty) {
+                        Ok(AbiType::Scalar(_)) => {
+                            if let LocalStorage::Scalar(var) = self.storage[param.0 as usize] {
+                                self.builder.def_var(var, entry_params[machine_index]);
+                            }
+                            machine_index += 1;
                         }
-                        machine_index += 1;
+                        Ok(AbiType::Aggregate(_)) => {
+                            if let LocalStorage::Pointer(var) = self.storage[param.0 as usize] {
+                                self.builder.def_var(var, entry_params[machine_index]);
+                            }
+                            machine_index += 1;
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -679,9 +725,36 @@ impl Translation<'_, '_, '_> {
     }
 
     fn zero_return_values(&mut self) -> Vec<Value> {
-        match machine_type(self.pointer, &self.function.ret_ty) {
-            MachineType::Value(machine) => vec![self.builder.ins().iconst(machine, 0)],
+        match abi_type(self.program, self.pointer, &self.function.ret_ty) {
+            Ok(AbiType::Scalar(machine)) => vec![self.builder.ins().iconst(machine, 0)],
             _ => Vec::new(),
+        }
+    }
+
+    fn is_aggregate_return(&self) -> bool {
+        matches!(
+            abi_type(self.program, self.pointer, &self.function.ret_ty),
+            Ok(AbiType::Aggregate(_))
+        )
+    }
+
+    fn create_aggregate_slot(&mut self, layout: &Layout) -> StackSlot {
+        let size = layout.size.max(1) as u32;
+        let align_shift = layout.align.max(1).trailing_zeros() as u8;
+        self.builder.create_sized_stack_slot(StackSlotData::new(
+            StackSlotKind::ExplicitSlot,
+            size,
+            align_shift,
+        ))
+    }
+
+    fn return_pointer(&mut self) -> Value {
+        match self.storage.first().copied() {
+            Some(LocalStorage::Pointer(var)) => self.builder.use_var(var),
+            _ => {
+                self.internal_error("the sret return place is not a pointer");
+                self.builder.ins().iconst(self.pointer, 0)
+            }
         }
     }
 
@@ -711,17 +784,18 @@ impl Translation<'_, '_, '_> {
                     self.assign(place, result, span);
                 }
             }
-            Rvalue::Aggregate(_, _) => {
-                self.error(
-                    span,
-                    "aggregate values are not supported by the Cranelift backend yet",
-                );
+            Rvalue::Aggregate(kind, operands) => {
+                self.translate_aggregate(place, kind, operands, span);
             }
-            Rvalue::Discriminant(_) => {
-                self.error(
-                    span,
-                    "`discriminant` is not supported by the Cranelift backend yet (aggregate values are not supported)",
-                );
+            Rvalue::Discriminant(inner) => {
+                if let Some((address, _)) = self.place_address(inner, span) {
+                    let tag = self
+                        .builder
+                        .ins()
+                        .load(types::I32, MemFlagsData::new(), address, 0);
+                    let tag = self.builder.ins().uextend(types::I64, tag);
+                    self.assign(place, tag, span);
+                }
             }
             Rvalue::Call { callee, args } => self.translate_call(place, callee, args, span),
         }
@@ -731,11 +805,27 @@ impl Translation<'_, '_, '_> {
         let span = terminator.span;
         match &terminator.kind {
             TerminatorKind::Return(operand) => {
-                let values: Vec<Value> = match operand {
-                    Some(operand) => self.operand(operand, span).into_iter().collect(),
-                    None => Vec::new(),
-                };
-                self.builder.ins().return_(&values);
+                match abi_type(self.program, self.pointer, &self.function.ret_ty) {
+                    Ok(AbiType::Aggregate(layout)) => {
+                        // The value was already written into the sret place unless
+                        // the operand is a different aggregate.
+                        if let Some(operand) = operand
+                            && !self.is_return_place_operand(operand)
+                            && let Some(source) = self.operand(operand, span)
+                        {
+                            let destination = self.return_pointer();
+                            self.copy_bytes(destination, 0, source, 0, layout.size);
+                        }
+                        self.builder.ins().return_(&[]);
+                    }
+                    _ => {
+                        let values: Vec<Value> = match operand {
+                            Some(operand) => self.operand(operand, span).into_iter().collect(),
+                            None => Vec::new(),
+                        };
+                        self.builder.ins().return_(&values);
+                    }
+                }
             }
             TerminatorKind::Goto(target) => {
                 let block = self.block(*target);
@@ -782,30 +872,395 @@ impl Translation<'_, '_, '_> {
         }
     }
 
+    fn storage(&self, local: LocalId) -> LocalStorage {
+        self.storage
+            .get(local.0 as usize)
+            .copied()
+            .unwrap_or(LocalStorage::None)
+    }
+
     fn read_place(&mut self, place: &Place, span: Span) -> Option<Value> {
-        if !place.projection.is_empty() {
-            self.error(
-                span,
-                "field projections are not supported by the Cranelift backend yet",
-            );
-            return None;
+        if place.projection.is_empty() {
+            match self.storage(place.local) {
+                LocalStorage::Scalar(var) | LocalStorage::Pointer(var) => {
+                    return Some(self.builder.use_var(var));
+                }
+                LocalStorage::Slot(slot) => {
+                    return Some(self.builder.ins().stack_addr(self.pointer, slot, 0));
+                }
+                LocalStorage::None => return None,
+            }
         }
-        match self.vars.get(place.local.0 as usize).copied().flatten() {
-            Some(var) => Some(self.builder.use_var(var)),
-            None => None,
+        let (address, pointee) = self.place_address(place, span)?;
+        match abi_type(self.program, self.pointer, &pointee) {
+            Ok(AbiType::Scalar(machine)) => Some(self.builder.ins().load(
+                machine,
+                MemFlagsData::new(),
+                address,
+                0,
+            )),
+            Ok(AbiType::Aggregate(_)) => Some(address),
+            Ok(AbiType::Nothing) => None,
+            Err(error) => {
+                self.error(span, error.message);
+                None
+            }
         }
     }
 
     fn assign(&mut self, place: &Place, value: Value, span: Span) {
-        if !place.projection.is_empty() {
-            self.error(
-                span,
-                "field projections are not supported by the Cranelift backend yet",
-            );
+        let Some(local_ty) = self
+            .function
+            .locals
+            .get(place.local.0 as usize)
+            .map(|local| local.ty.clone())
+        else {
             return;
+        };
+        if place.projection.is_empty() {
+            match self.storage(place.local) {
+                LocalStorage::Scalar(var) => {
+                    self.builder.def_var(var, value);
+                    return;
+                }
+                LocalStorage::Pointer(var) => {
+                    let destination = self.builder.use_var(var);
+                    self.copy_whole(destination, value, &local_ty, span);
+                    return;
+                }
+                LocalStorage::Slot(slot) => {
+                    let destination = self.builder.ins().stack_addr(self.pointer, slot, 0);
+                    self.copy_whole(destination, value, &local_ty, span);
+                    return;
+                }
+                LocalStorage::None => return,
+            }
         }
-        if let Some(var) = self.vars.get(place.local.0 as usize).copied().flatten() {
-            self.builder.def_var(var, value);
+        let Some((address, pointee)) = self.place_address(place, span) else {
+            return;
+        };
+        match abi_type(self.program, self.pointer, &pointee) {
+            Ok(AbiType::Scalar(_)) => {
+                self.builder
+                    .ins()
+                    .store(MemFlagsData::new(), value, address, 0);
+            }
+            Ok(AbiType::Aggregate(layout)) => {
+                self.copy_bytes(address, 0, value, 0, layout.size);
+            }
+            _ => {}
+        }
+    }
+
+    /// Stores an aggregate (or scalar) value into memory.
+    fn copy_whole(&mut self, destination: Value, source: Value, ty: &MirType, span: Span) {
+        match abi_type(self.program, self.pointer, ty) {
+            Ok(AbiType::Aggregate(layout)) => {
+                self.copy_bytes(destination, 0, source, 0, layout.size);
+            }
+            Ok(AbiType::Scalar(machine)) => {
+                let _ = machine;
+                self.builder
+                    .ins()
+                    .store(MemFlagsData::new(), source, destination, 0);
+            }
+            Ok(AbiType::Nothing) => {}
+            Err(error) => self.error(span, error.message),
+        }
+    }
+
+    /// Address and pointee type of a place that lives in memory.
+    fn place_address(&mut self, place: &Place, span: Span) -> Option<(Value, MirType)> {
+        let base_ty = self.function.locals.get(place.local.0 as usize)?.ty.clone();
+        let mut address = match self.storage(place.local) {
+            LocalStorage::Slot(slot) => self.builder.ins().stack_addr(self.pointer, slot, 0),
+            LocalStorage::Pointer(var) => self.builder.use_var(var),
+            _ => {
+                self.error(span, "cannot take the address of this local");
+                return None;
+            }
+        };
+        let mut ty = base_ty;
+        let mut variant: Option<u32> = None;
+        for projection in &place.projection {
+            match projection {
+                Projection::Downcast(index) => {
+                    if !matches!(ty, MirType::Adt(_)) {
+                        self.error(span, "downcast requires an enum");
+                        return None;
+                    }
+                    self.check_downcast(address, *index, span);
+                    variant = Some(*index);
+                }
+                Projection::Field(index) => {
+                    let computed: Result<(u64, MirType), String> = match &ty {
+                        MirType::Tuple(elems) => match elems.get(*index as usize) {
+                            Some(field) => layout::fields_offset(self.program, elems, *index)
+                                .map(|offset| (offset, field.clone()))
+                                .map_err(|error| error.message),
+                            None => Err(format!("field index {index} is out of bounds")),
+                        },
+                        MirType::Adt(adt) => {
+                            let info = &self.program.adts[adt.0 as usize];
+                            match info.kind {
+                                AdtKind::Struct => match info.fields.get(*index as usize) {
+                                    Some(field) => {
+                                        layout::fields_offset(self.program, &info.fields, *index)
+                                            .map(|offset| (offset, field.clone()))
+                                            .map_err(|error| error.message)
+                                    }
+                                    None => Err(format!("field index {index} is out of bounds")),
+                                },
+                                AdtKind::Enum => match variant {
+                                    Some(variant_index) => {
+                                        match info.variants[variant_index as usize]
+                                            .fields
+                                            .get(*index as usize)
+                                        {
+                                            Some(field) => layout::variant_field_offset(
+                                                self.program,
+                                                *adt,
+                                                variant_index,
+                                                *index,
+                                            )
+                                            .map(|offset| (offset, field.clone()))
+                                            .map_err(|error| error.message),
+                                            None => {
+                                                Err(format!("field index {index} is out of bounds"))
+                                            }
+                                        }
+                                    }
+                                    None => {
+                                        Err("enum field access requires a downcast".to_string())
+                                    }
+                                },
+                            }
+                        }
+                        _ => Err("field access requires an aggregate type".to_string()),
+                    };
+                    match computed {
+                        Ok((offset, field_ty)) => {
+                            if offset != 0 {
+                                let offset = self.builder.ins().iconst(types::I64, offset as i64);
+                                address = self.builder.ins().iadd(address, offset);
+                            }
+                            ty = field_ty;
+                            variant = None;
+                        }
+                        Err(message) => {
+                            self.error(span, message);
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
+        Some((address, ty))
+    }
+
+    /// Defensive discriminant check: a downcast only reads the payload if
+    /// the runtime variant matches, trapping otherwise (like the
+    /// interpreter).
+    fn check_downcast(&mut self, address: Value, expected: u32, span: Span) {
+        let tag = self
+            .builder
+            .ins()
+            .load(types::I32, MemFlagsData::new(), address, 0);
+        let expected_value = self.builder.ins().iconst(types::I32, i64::from(expected));
+        let matches = self.builder.ins().icmp(IntCC::Equal, tag, expected_value);
+        let trap_block = self.builder.create_block();
+        let continue_block = self.builder.create_block();
+        self.builder
+            .ins()
+            .brif(matches, continue_block, &[], trap_block, &[]);
+        self.builder.switch_to_block(trap_block);
+        self.emit_runtime_error(runtime::ERROR_INVALID_INSTRUCTION, span);
+        self.builder.ins().jump(self.error_return, &[]);
+        self.builder.switch_to_block(continue_block);
+    }
+
+    /// Copies `size` bytes between two addresses, word-wise. Used instead of a
+    /// `memcpy` runtime dependency; padding bytes are copied but never
+    /// interpreted.
+    fn copy_bytes(
+        &mut self,
+        destination: Value,
+        destination_offset: u32,
+        source: Value,
+        source_offset: u32,
+        size: u64,
+    ) {
+        let mut offset = 0u64;
+        while offset + 8 <= size {
+            let value = self.builder.ins().load(
+                types::I64,
+                MemFlagsData::new(),
+                source,
+                (u64::from(source_offset) + offset) as i32,
+            );
+            self.builder.ins().store(
+                MemFlagsData::new(),
+                value,
+                destination,
+                (u64::from(destination_offset) + offset) as i32,
+            );
+            offset += 8;
+        }
+        if offset + 4 <= size {
+            let value = self.builder.ins().load(
+                types::I32,
+                MemFlagsData::new(),
+                source,
+                (u64::from(source_offset) + offset) as i32,
+            );
+            self.builder.ins().store(
+                MemFlagsData::new(),
+                value,
+                destination,
+                (u64::from(destination_offset) + offset) as i32,
+            );
+            offset += 4;
+        }
+        if offset + 2 <= size {
+            let value = self.builder.ins().load(
+                types::I16,
+                MemFlagsData::new(),
+                source,
+                (u64::from(source_offset) + offset) as i32,
+            );
+            self.builder.ins().store(
+                MemFlagsData::new(),
+                value,
+                destination,
+                (u64::from(destination_offset) + offset) as i32,
+            );
+            offset += 2;
+        }
+        if offset < size {
+            let value = self.builder.ins().load(
+                types::I8,
+                MemFlagsData::new(),
+                source,
+                (u64::from(source_offset) + offset) as i32,
+            );
+            self.builder.ins().store(
+                MemFlagsData::new(),
+                value,
+                destination,
+                (u64::from(destination_offset) + offset) as i32,
+            );
+        }
+    }
+
+    fn translate_aggregate(
+        &mut self,
+        destination: &Place,
+        kind: &AggregateKind,
+        operands: &[Operand],
+        span: Span,
+    ) {
+        let Some((address, ty)) = self.place_address(destination, span) else {
+            return;
+        };
+        match kind {
+            AggregateKind::Tuple => {
+                let MirType::Tuple(elems) = &ty else {
+                    self.error(span, "tuple aggregate into a non-tuple place");
+                    return;
+                };
+                let elems = elems.clone();
+                for (index, operand) in operands.iter().enumerate() {
+                    let Some(field_ty) = elems.get(index).cloned() else {
+                        break;
+                    };
+                    let offset = layout::fields_offset(self.program, &elems, index as u32);
+                    let Some(offset) = self.layout_offset(offset, span) else {
+                        return;
+                    };
+                    self.store_operand_at(address, offset, &field_ty, operand, span);
+                }
+            }
+            AggregateKind::Struct { adt } => {
+                let fields = self.program.adts[adt.0 as usize].fields.clone();
+                for (index, operand) in operands.iter().enumerate() {
+                    let Some(field_ty) = fields.get(index).cloned() else {
+                        break;
+                    };
+                    let offset = layout::fields_offset(self.program, &fields, index as u32);
+                    let Some(offset) = self.layout_offset(offset, span) else {
+                        return;
+                    };
+                    self.store_operand_at(address, offset, &field_ty, operand, span);
+                }
+            }
+            AggregateKind::Enum { adt, variant } => {
+                let tag = self.builder.ins().iconst(types::I32, i64::from(*variant));
+                self.builder
+                    .ins()
+                    .store(MemFlagsData::new(), tag, address, 0);
+                let fields = self.program.adts[adt.0 as usize].variants[*variant as usize]
+                    .fields
+                    .clone();
+                for (index, operand) in operands.iter().enumerate() {
+                    let Some(field_ty) = fields.get(index).cloned() else {
+                        break;
+                    };
+                    let offset =
+                        layout::variant_field_offset(self.program, *adt, *variant, index as u32);
+                    let Some(offset) = self.layout_offset(offset, span) else {
+                        return;
+                    };
+                    self.store_operand_at(address, offset, &field_ty, operand, span);
+                }
+            }
+        }
+    }
+
+    fn store_operand_at(
+        &mut self,
+        address: Value,
+        offset: u64,
+        ty: &MirType,
+        operand: &Operand,
+        span: Span,
+    ) {
+        let Some(value) = self.operand(operand, span) else {
+            return;
+        };
+        match abi_type(self.program, self.pointer, ty) {
+            Ok(AbiType::Scalar(_)) => {
+                self.builder
+                    .ins()
+                    .store(MemFlagsData::new(), value, address, offset as i32);
+            }
+            Ok(AbiType::Aggregate(layout)) => {
+                self.copy_bytes(address, offset as u32, value, 0, layout.size);
+            }
+            Ok(AbiType::Nothing) => {}
+            Err(error) => self.error(span, error.message),
+        }
+    }
+
+    fn is_return_place_operand(&self, operand: &Operand) -> bool {
+        match operand {
+            Operand::Copy(place) | Operand::Move(place) => {
+                place.local == LocalId(0) && place.projection.is_empty()
+            }
+            Operand::Const(_) => false,
+        }
+    }
+
+    fn layout_offset(
+        &mut self,
+        result: Result<u64, layout::LayoutError>,
+        span: Span,
+    ) -> Option<u64> {
+        match result {
+            Ok(offset) => Some(offset),
+            Err(error) => {
+                self.error(span, error.message);
+                None
+            }
         }
     }
 
@@ -945,24 +1400,38 @@ impl Translation<'_, '_, '_> {
             );
             return;
         };
-        let signature = match make_signature(self.call_conv, self.pointer, &params, &ret) {
-            Ok(signature) => signature,
-            Err(error) => {
-                self.errors.push(CodegenError {
-                    file: Some(self.function.file.clone()),
-                    span: Some(span),
-                    message: error.message,
-                });
-                return;
-            }
-        };
+        let signature =
+            match abi_signature(self.program, self.call_conv, self.pointer, &params, &ret) {
+                Ok(signature) => signature,
+                Err(error) => {
+                    self.errors.push(CodegenError {
+                        file: Some(self.function.file.clone()),
+                        span: Some(span),
+                        message: error.message,
+                    });
+                    return;
+                }
+            };
         let signature_ref = self.builder.import_signature(signature);
 
         let mut machine_args = Vec::new();
+        // Hidden return pointer first.
+        if matches!(
+            abi_type(self.program, self.pointer, &ret),
+            Ok(AbiType::Aggregate(_))
+        ) {
+            match self.place_address(destination, span) {
+                Some((address, _)) => machine_args.push(address),
+                None => return,
+            }
+        }
         for arg in args {
-            let nothing = self
-                .operand_type(arg)
-                .is_some_and(|ty| matches!(machine_type(self.pointer, &ty), MachineType::Nothing));
+            let nothing = self.operand_type(arg).is_some_and(|ty| {
+                matches!(
+                    abi_type(self.program, self.pointer, &ty),
+                    Ok(AbiType::Nothing)
+                )
+            });
             if nothing {
                 continue;
             }
@@ -976,7 +1445,11 @@ impl Translation<'_, '_, '_> {
             .ins()
             .call_indirect(signature_ref, callee_value, &machine_args);
         let results = self.builder.inst_results(call).to_vec();
-        if let Some(result) = results.first() {
+        if matches!(
+            abi_type(self.program, self.pointer, &ret),
+            Ok(AbiType::Scalar(_))
+        ) && let Some(result) = results.first()
+        {
             self.assign(destination, *result, span);
         }
         self.guard_pending_error();
@@ -999,13 +1472,11 @@ impl Translation<'_, '_, '_> {
     fn operand_type(&self, operand: &Operand) -> Option<MirType> {
         match operand {
             Operand::Copy(place) | Operand::Move(place) => {
-                if !place.projection.is_empty() {
-                    return None;
+                let base = &self.function.locals.get(place.local.0 as usize)?.ty;
+                match layout::project_type(self.program, base, &place.projection) {
+                    Ok((ty, _)) => Some(ty),
+                    Err(_) => None,
                 }
-                self.function
-                    .locals
-                    .get(place.local.0 as usize)
-                    .map(|local| local.ty.clone())
             }
             Operand::Const(value) => Some(match value {
                 ConstValue::Int(_) => MirType::Int,
@@ -1326,5 +1797,120 @@ mod tests {
         let first = compile_source(source).clif;
         let second = compile_source(source).clif;
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn structs_agree() {
+        assert_agree(
+            "struct P { x: Int, y: Int } \
+             fn sum(p: P) -> Int { p.x + p.y } \
+             fn main() -> Int { let p = P { x: 3, y: 4 }; sum(p) }",
+        );
+        assert_agree(
+            "struct Inner { v: Int } struct Outer { inner: Inner } \
+             fn main() -> Int { let o = Outer { inner: Inner { v: 9 } }; o.inner.v }",
+        );
+        assert_agree(
+            "struct Empty { } fn make() -> Empty { Empty { } } \
+             fn main() -> Int { let e = make(); 1 }",
+        );
+        assert_agree(
+            "struct P { x: Int } fn make(x: Int) -> P { P { x: x } } \
+             fn main() -> Int { make(5).x }",
+        );
+    }
+
+    #[test]
+    fn enums_agree() {
+        assert_agree(
+            "enum E { A, B(Int) } \
+             fn pick(e: E) -> Int { match e { E::A => 1, E::B(n) => n } } \
+             fn main() -> Int { pick(E::B(5)) + pick(E::A) }",
+        );
+        assert_agree(
+            "enum E { A(Bool), B(Int, Int) } \
+             fn f(e: E) -> Int { \
+                 match e { E::A(b) => if b { 1 } else { 0 }, E::B(x, y) => x + y } } \
+             fn main() -> Int { f(E::A(true)) + f(E::B(2, 3)) }",
+        );
+        assert_agree(
+            "enum Option { Some(Int), None } \
+             fn unwrap_or(o: Option, fallback: Int) -> Int { \
+                 match o { Option::Some(v) => v, Option::None => fallback } } \
+             fn main() -> Int { unwrap_or(Option::Some(7), 0) + unwrap_or(Option::None, 1) }",
+        );
+    }
+
+    #[test]
+    fn generic_aggregates_agree() {
+        assert_agree(
+            "struct Pair<T, U> { first: T, second: U } \
+             fn main() -> Int { let p = Pair { first: 1, second: true }; p.first }",
+        );
+        assert_agree(
+            "struct Pair<T> { first: T, second: T } \
+             fn second<T>(p: Pair<T>) -> T { p.second } \
+             fn main() -> Int { second(Pair { first: 1, second: 2 }) }",
+        );
+        assert_agree(
+            "enum Option<T> { Some(T), None } \
+             fn unwrap_or<T>(o: Option<T>, fallback: T) -> T { \
+                 match o { Option::Some(v) => v, Option::None => fallback } } \
+             fn main() -> Int { \
+                 let a = unwrap_or(Option::Some(3), 0); \
+                 let b = if unwrap_or(Option::Some(true), false) { 1 } else { 0 }; \
+                 a + b }",
+        );
+    }
+
+    #[test]
+    fn aggregate_abi_agrees() {
+        // Multiple aggregate parameters mixed with scalars.
+        assert_agree(
+            "struct P { x: Int, y: Int } \
+             fn dot(a: P, b: P, scale: Int) -> Int { (a.x * b.x + a.y * b.y) * scale } \
+             fn main() -> Int { dot(P { x: 1, y: 2 }, P { x: 3, y: 4 }, 2) }",
+        );
+        // Aggregate returns fed into other aggregate functions.
+        assert_agree(
+            "struct P { x: Int } \
+             fn make(x: Int) -> P { P { x: x } } \
+             fn twice(p: P) -> P { P { x: p.x + p.x } } \
+             fn main() -> Int { twice(make(4)).x }",
+        );
+        // Recursive function with an aggregate argument and return.
+        assert_agree(
+            "struct Acc { total: Int } \
+             fn add(acc: Acc, n: Int) -> Acc { \
+                 if n == 0 { acc } else { add(Acc { total: acc.total + n }, n - 1) } } \
+             fn main() -> Int { add(Acc { total: 0 }, 5).total }",
+        );
+    }
+
+    #[test]
+    fn aggregate_with_text_is_rejected() {
+        let output = compile_source("struct S { t: Text } fn main() { let s = S { t: \"x\" }; }");
+        match output.result {
+            Ok(_) => panic!("Text inside an aggregate must be rejected natively"),
+            Err(errors) => assert!(
+                errors.iter().any(|error| error.message.contains("Text")
+                    || error.message.contains("native representation")),
+                "{errors:?}"
+            ),
+        }
+    }
+
+    #[test]
+    fn recursive_aggregate_is_rejected() {
+        let output = compile_source("struct S { next: S } fn main(s: S) { }");
+        match output.result {
+            Ok(_) => panic!("an infinitely sized struct must be rejected"),
+            Err(errors) => assert!(
+                errors
+                    .iter()
+                    .any(|error| error.message.contains("recursive")),
+                "{errors:?}"
+            ),
+        }
     }
 }

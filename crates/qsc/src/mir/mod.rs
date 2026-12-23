@@ -14,6 +14,7 @@
 //! - Every block has exactly one terminator.
 
 pub mod interp;
+pub mod layout;
 pub mod lower;
 pub mod validate;
 

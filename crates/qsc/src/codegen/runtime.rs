@@ -11,6 +11,7 @@ use std::cell::RefCell;
 /// Error codes shared with generated code.
 pub const ERROR_DIVISION_BY_ZERO: i32 = 1;
 pub const ERROR_OVERFLOW: i32 = 2;
+pub const ERROR_INVALID_INSTRUCTION: i32 = 3;
 
 /// A runtime error raised by native code.
 #[derive(Clone, Debug, PartialEq, Eq)]

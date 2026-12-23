@@ -228,3 +228,12 @@ One structured diagnostic type, rendered two ways (human-readable with source sn
 - `unsafe` blocks
 - Incremental compilation, LLVM backend, Wasm
 - Full Rust-level borrow checking
+
+## 9. Native execution (M6.5, implemented)
+
+The Cranelift backend executes validated, monomorphized MIR for scalars and
+aggregates. Its memory layout and internal ABI are documented in
+[REPRESENTATION.md](REPRESENTATION.md); layout computation lives in
+`mir/layout.rs` and is independent of the backend. The interpreter remains the
+semantic reference, and differential tests require both engines to agree on
+values and runtime errors. `Text` has no native representation yet.
