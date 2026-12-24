@@ -1,0 +1,4 @@
+# Golden fixtures and Quintry sources are compared byte-for-byte by tests;
+# always check them out with LF endings (Windows autocrlf would break them).
+*.golden text eol=lf
+*.q text eol=lf

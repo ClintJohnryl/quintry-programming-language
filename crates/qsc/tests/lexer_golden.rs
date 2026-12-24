@@ -67,12 +67,14 @@ fn lexer_golden() {
         if bless {
             fs::write(&golden, &actual).unwrap();
         } else {
-            let expected = fs::read_to_string(&golden).unwrap_or_else(|_| {
-                panic!(
-                    "missing {}; run QUINTRY_BLESS=1 cargo test",
-                    golden.display()
-                )
-            });
+            let expected = fs::read_to_string(&golden)
+                .map(|text| text.replace("\r\n", "\n"))
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "missing {}; run QUINTRY_BLESS=1 cargo test",
+                        golden.display()
+                    )
+                });
             assert_eq!(
                 actual,
                 expected,
