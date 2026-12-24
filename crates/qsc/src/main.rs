@@ -819,9 +819,54 @@ fn runtime_archive() -> Result<PathBuf, String> {
     let directory = executable
         .parent()
         .ok_or_else(|| "the compiler executable has no directory".to_string())?;
+    // Packaged layout first: the archive shipped next to the compiler.
     for name in ["libquintry_rt.a", "quintry_rt.lib"] {
         let candidate = directory.join(name);
         if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    // Cargo layout: building the compiler as a dependency of itself (cargo
+    // run / cargo test in a fresh checkout) places the runtime rlib next to
+    // the binary; it contains the same object files and links identically
+    // when passed by path.
+    let next_to_exe = directory.join("libquintry_rt.rlib");
+    if next_to_exe.is_file() {
+        return Ok(next_to_exe);
+    }
+    // Hashed artifacts under deps/ (other Cargo layouts / targets).
+    if let Ok(entries) = std::fs::read_dir(directory.join("deps")) {
+        let mut candidates: Vec<PathBuf> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                (name.starts_with("libquintry_rt") || name.starts_with("quintry_rt"))
+                    && (name.ends_with(".a") || name.ends_with(".lib"))
+            })
+            .collect();
+        candidates.sort();
+        if let Some(candidate) = candidates.into_iter().next() {
+            return Ok(candidate);
+        }
+    }
+    // Per-package artifact directories used by some Cargo versions/layouts:
+    // build/quintry-rt/<hash>/out/quintry_rt-<hash>.lib (or .rlib).
+    if let Ok(packages) = std::fs::read_dir(directory.join("build").join("quintry-rt")) {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        for package in packages.flatten() {
+            let out = package.path().join("out");
+            if let Ok(entries) = std::fs::read_dir(&out) {
+                candidates.extend(entries.flatten().map(|entry| entry.path()));
+            }
+        }
+        candidates.retain(|path| {
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            name.starts_with("quintry_rt") || name.starts_with("libquintry_rt")
+        });
+        // Prefer the native library (.lib) over the Rust archive (.rlib).
+        candidates.sort_by_key(|path| !path.extension().is_some_and(|ext| ext == "lib"));
+        if let Some(candidate) = candidates.into_iter().next() {
             return Ok(candidate);
         }
     }
