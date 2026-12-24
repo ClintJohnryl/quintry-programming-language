@@ -339,7 +339,9 @@ fn discover_loans(function: &MirFn) -> (Vec<Loan>, HashMap<(usize, usize), LoanI
     let mut loan_at = HashMap::new();
     for (block_index, block) in function.blocks.iter().enumerate() {
         for (statement_index, statement) in block.statements.iter().enumerate() {
-            let StatementKind::Assign(_, rvalue) = &statement.kind;
+            let StatementKind::Assign(_, rvalue) = &statement.kind else {
+                continue;
+            };
             if let Rvalue::Ref { mutable, place } = rvalue {
                 let id = LoanId(loans.len() as u32);
                 loans.push(Loan {
@@ -662,7 +664,9 @@ fn transfer_statement(
     loan_at: &HashMap<(usize, usize), LoanId>,
     summaries: &[FnSummary],
 ) {
-    let StatementKind::Assign(place, rvalue) = &statement.kind;
+    let StatementKind::Assign(place, rvalue) = &statement.kind else {
+        return;
+    };
     let mut incoming = rvalue_refs(
         rvalue,
         state,
@@ -725,7 +729,11 @@ fn rvalue_refs(
                     .collect()
             }
         }
-        Rvalue::Binary(..) | Rvalue::Unary(..) | Rvalue::Discriminant(_) => BTreeSet::new(),
+        Rvalue::Binary(..)
+        | Rvalue::Unary(..)
+        | Rvalue::Discriminant(_)
+        | Rvalue::Input
+        | Rvalue::ToText(_) => BTreeSet::new(),
     }
 }
 
@@ -826,7 +834,16 @@ fn live_before_block(
 }
 
 fn statement_uses_defs(statement: &Statement) -> (BTreeSet<LocalId>, BTreeSet<LocalId>) {
-    let StatementKind::Assign(place, rvalue) = &statement.kind;
+    if let StatementKind::Print { value, .. } = &statement.kind {
+        let mut uses = BTreeSet::new();
+        if let Operand::Copy(place) | Operand::Move(place) = value {
+            uses.insert(place.local);
+        }
+        return (uses, BTreeSet::new());
+    }
+    let StatementKind::Assign(place, rvalue) = &statement.kind else {
+        unreachable!("print handled above")
+    };
     let mut uses = BTreeSet::new();
     let mut defs = BTreeSet::new();
     if place.projection.is_empty() {
@@ -889,7 +906,11 @@ fn check_statement_accesses(
     state: &RefMap,
     errors: &mut Vec<OwnershipError>,
 ) {
-    let StatementKind::Assign(place, rvalue) = &statement.kind;
+    let StatementKind::Assign(place, rvalue) = &statement.kind else {
+        // Reads through `print` do not conflict with live loans (the checker
+        // does not treat reads as conflicts yet).
+        return;
+    };
     let span = statement.span;
 
     if let Rvalue::Ref {
@@ -1062,7 +1083,7 @@ fn successors(function: &MirFn, block: BlockId) -> Vec<BlockId> {
 
 fn operands(rvalue: &Rvalue) -> Vec<&Operand> {
     match rvalue {
-        Rvalue::Use(operand) | Rvalue::Unary(_, operand) => vec![operand],
+        Rvalue::Use(operand) | Rvalue::Unary(_, operand) | Rvalue::ToText(operand) => vec![operand],
         Rvalue::Binary(_, lhs, rhs) => vec![lhs, rhs],
         Rvalue::Aggregate(_, operands) => operands.iter().collect(),
         Rvalue::Call { callee, args } => {
@@ -1070,7 +1091,7 @@ fn operands(rvalue: &Rvalue) -> Vec<&Operand> {
             operands.extend(args.iter());
             operands
         }
-        Rvalue::Ref { .. } | Rvalue::Discriminant(_) => Vec::new(),
+        Rvalue::Ref { .. } | Rvalue::Discriminant(_) | Rvalue::Input => Vec::new(),
     }
 }
 

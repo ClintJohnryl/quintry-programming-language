@@ -1,7 +1,8 @@
 [package]
 name = "qsc"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
+license = "Apache-2.0"
 
 [[bin]]
 name = "quintry"
@@ -10,8 +11,10 @@ path = "src/main.rs"
 [dependencies]
 unicode-ident = "1"
 qpt = { path = "../qpt" }
+quintry-rt = { path = "../quintry-rt" }
 cranelift-codegen = "0.139"
 cranelift-frontend = "0.139"
 cranelift-jit = "0.139"
 cranelift-module = "0.139"
 cranelift-native = "0.139"
+cranelift-object = "0.139"

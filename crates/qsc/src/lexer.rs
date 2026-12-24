@@ -23,6 +23,9 @@ pub enum TokenKind {
     Return,
     Break,
     Continue,
+    For,
+    In,
+    Loop,
     Struct,
     Enum,
     Type,
@@ -46,13 +49,20 @@ pub enum TokenKind {
     Colon,
     ColonColon,
     Dot,
+    DotDot,
+    DotDotEq,
     Arrow,
     FatArrow,
     Plus,
+    PlusEq,
     Minus,
+    MinusEq,
     Star,
+    StarEq,
     Slash,
+    SlashEq,
     Percent,
+    PercentEq,
     Eq,
     EqEq,
     NotEq,
@@ -87,6 +97,9 @@ impl TokenKind {
             Return => "Return",
             Break => "Break",
             Continue => "Continue",
+            For => "For",
+            In => "In",
+            Loop => "Loop",
             Struct => "Struct",
             Enum => "Enum",
             Type => "Type",
@@ -109,13 +122,20 @@ impl TokenKind {
             Colon => "Colon",
             ColonColon => "ColonColon",
             Dot => "Dot",
+            DotDot => "DotDot",
+            DotDotEq => "DotDotEq",
             Arrow => "Arrow",
             FatArrow => "FatArrow",
             Plus => "Plus",
+            PlusEq => "PlusEq",
             Minus => "Minus",
+            MinusEq => "MinusEq",
             Star => "Star",
+            StarEq => "StarEq",
             Slash => "Slash",
+            SlashEq => "SlashEq",
             Percent => "Percent",
+            PercentEq => "PercentEq",
             Eq => "Eq",
             EqEq => "EqEq",
             NotEq => "NotEq",
@@ -336,11 +356,45 @@ impl<'src> Lexer<'src> {
             ']' => TokenKind::RBracket,
             ',' => TokenKind::Comma,
             ';' => TokenKind::Semi,
-            '.' => TokenKind::Dot,
-            '+' => TokenKind::Plus,
-            '*' => TokenKind::Star,
-            '%' => TokenKind::Percent,
-            '/' => TokenKind::Slash,
+            '.' => {
+                if self.eat('.') {
+                    if self.eat('=') {
+                        TokenKind::DotDotEq
+                    } else {
+                        TokenKind::DotDot
+                    }
+                } else {
+                    TokenKind::Dot
+                }
+            }
+            '+' => {
+                if self.eat('=') {
+                    TokenKind::PlusEq
+                } else {
+                    TokenKind::Plus
+                }
+            }
+            '*' => {
+                if self.eat('=') {
+                    TokenKind::StarEq
+                } else {
+                    TokenKind::Star
+                }
+            }
+            '%' => {
+                if self.eat('=') {
+                    TokenKind::PercentEq
+                } else {
+                    TokenKind::Percent
+                }
+            }
+            '/' => {
+                if self.eat('=') {
+                    TokenKind::SlashEq
+                } else {
+                    TokenKind::Slash
+                }
+            }
             ':' => {
                 if self.eat(':') {
                     TokenKind::ColonColon
@@ -351,6 +405,8 @@ impl<'src> Lexer<'src> {
             '-' => {
                 if self.eat('>') {
                     TokenKind::Arrow
+                } else if self.eat('=') {
+                    TokenKind::MinusEq
                 } else {
                     TokenKind::Minus
                 }
@@ -448,6 +504,9 @@ fn keyword(text: &str) -> Option<TokenKind> {
         "return" => Return,
         "break" => Break,
         "continue" => Continue,
+        "for" => For,
+        "in" => In,
+        "loop" => Loop,
         "struct" => Struct,
         "enum" => Enum,
         "type" => Type,
@@ -519,6 +578,53 @@ mod tests {
                 TokenKind::Lt,
                 TokenKind::Ge,
                 TokenKind::Gt,
+                TokenKind::Eof,
+            ]
+        );
+    }
+
+    #[test]
+    fn ergonomic_tokens_use_maximal_munch() {
+        assert_eq!(
+            kinds("for i in 0..n loop 1..=m x += 1 x -= 1 x *= 2 x /= 2 x %= 2"),
+            vec![
+                TokenKind::For,
+                TokenKind::Ident,
+                TokenKind::In,
+                TokenKind::Int,
+                TokenKind::DotDot,
+                TokenKind::Ident,
+                TokenKind::Loop,
+                TokenKind::Int,
+                TokenKind::DotDotEq,
+                TokenKind::Ident,
+                TokenKind::Ident,
+                TokenKind::PlusEq,
+                TokenKind::Int,
+                TokenKind::Ident,
+                TokenKind::MinusEq,
+                TokenKind::Int,
+                TokenKind::Ident,
+                TokenKind::StarEq,
+                TokenKind::Int,
+                TokenKind::Ident,
+                TokenKind::SlashEq,
+                TokenKind::Int,
+                TokenKind::Ident,
+                TokenKind::PercentEq,
+                TokenKind::Int,
+                TokenKind::Eof,
+            ]
+        );
+        // `..` does not swallow a single dot, and `+` stays `+` alone.
+        assert_eq!(
+            kinds(". .. ..= + +="),
+            vec![
+                TokenKind::Dot,
+                TokenKind::DotDot,
+                TokenKind::DotDotEq,
+                TokenKind::Plus,
+                TokenKind::PlusEq,
                 TokenKind::Eof,
             ]
         );

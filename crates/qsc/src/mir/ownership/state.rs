@@ -64,10 +64,20 @@ impl PathTable {
         }
         for block in &function.blocks {
             for statement in &block.statements {
-                let StatementKind::Assign(place, rvalue) = &statement.kind;
+                if let StatementKind::Print { value, .. } = &statement.kind {
+                    if let crate::mir::Operand::Copy(place) | crate::mir::Operand::Move(place) =
+                        value
+                    {
+                        collect_place(&mut paths, place);
+                    }
+                    continue;
+                }
+                let StatementKind::Assign(place, rvalue) = &statement.kind else {
+                    unreachable!("print handled above")
+                };
                 collect_place(&mut paths, place);
                 match rvalue {
-                    Rvalue::Use(operand) | Rvalue::Unary(_, operand) => {
+                    Rvalue::Use(operand) | Rvalue::Unary(_, operand) | Rvalue::ToText(operand) => {
                         if let crate::mir::Operand::Copy(place) | crate::mir::Operand::Move(place) =
                             operand
                         {
@@ -107,6 +117,7 @@ impl PathTable {
                         }
                     }
                     Rvalue::Discriminant(place) => collect_place(&mut paths, place),
+                    Rvalue::Input => {}
                     Rvalue::Ref { place, .. } => collect_place(&mut paths, place),
                 }
             }

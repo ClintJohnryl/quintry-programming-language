@@ -42,7 +42,8 @@ Unicode scalar values from the start of the line (a tab counts as one column).
 ### Keywords (reserved)
 
 ```text
-fn  let  mut  if  else  match  while  return  break  continue
+fn  let  mut  if  else  match  while  for  in  loop
+return  break  continue
 struct  enum  type  const  theorem  requires  ensures
 true  false  mod  use
 ```
@@ -76,8 +77,8 @@ error token. The inferred type of a string literal is `Text`.
 ### Punctuation and operators
 
 ```text
-( ) { } [ ] , ; : :: . -> =>
-+ - * / % = == != < <= > >= && || ! &
+( ) { } [ ] , ; : :: . .. ..= -> =>
++ += - -= * *= / /= % %= = == != < <= > >= && || ! &
 ```
 
 `|` alone is not a token in v0.1 (error, with a hint toward `||`).
@@ -131,19 +132,24 @@ proof_stmt   = "assume" IDENT ":" prop ";"
              | "absurd" "(" IDENT ")" ";" ;
 
 block        = "{" { stmt } [ expr ] "}" ;
-stmt         = let_stmt | assign_stmt | expr ";" ;
+stmt         = let_stmt | assign_stmt | compound_assign_stmt | print_stmt | expr ";" ;
 assign_stmt  = place "=" expr ";" ;
+compound_assign_stmt = place ( "+=" | "-=" | "*=" | "/=" | "%=" ) expr ";" ;
+print_stmt   = ( "print" | "println" ) "(" expr ")" ";" ;
 place        = IDENT { "." IDENT } ;
 let_stmt     = "let" [ "mut" ] IDENT [ ":" type ] "=" expr ";" ;
 
-expr         = if_expr | match_expr | while_expr | return_expr
-             | break_expr | continue_expr | binary_expr ;
-if_expr      = "if" condition block [ "else" ( if_expr | block ) ] ;
+expr         = if_expr | match_expr | while_expr | for_expr | loop_expr
+             | return_expr | break_expr | continue_expr | binary_expr ;
+if_expr      = "if" [ "let" pattern "=" ] condition block
+               [ "else" ( if_expr | block ) ] ;
 condition    = expr ;                   (* no bare struct literal here *)
 match_expr   = "match" condition "{" [ match_arms ] "}" ;
 match_arms   = match_arm { "," match_arm } [ "," ] ;
 match_arm    = pattern "=>" expr ;
-while_expr   = "while" condition block ;
+while_expr   = "while" [ "let" pattern "=" ] condition block ;
+for_expr     = "for" IDENT "in" expr ( ".." | "..=" ) expr block ;
+loop_expr    = "loop" block ;
 return_expr  = "return" [ expr ] ;
 break_expr   = "break" ;
 continue_expr= "continue" ;
@@ -216,14 +222,15 @@ std::fs::read(path: Text) -> Text
 std::fs::write(path: Text, contents: Text)
 ```
 
-Names and signatures are provisional until the runtime exists.
+Names and signatures are provisional until the runtime exists: there is no
+standard library yet, and `Text` currently has no native representation.
 
 ## 7. Deferred
 
 Block comments, char literals, floats, hex/binary/octal integers, raw and
 multi-line strings, `\u{...}` escapes, arrays/slices, closures, traits,
-`pub`, attributes, `loop`, `for`, `unsafe`, macros, and the final
-theorem/proof surface syntax.
+`pub`, attributes, `unsafe`, macros, and first-class ranges (ranges exist
+only in `for` headers).
 
 ## 8. Generics
 
@@ -314,3 +321,222 @@ Added in M10.
 - Elaboration is **not** verification: only the QPT kernel can mark a theorem
   `VERIFIED`. A theorem with no proof is `UNPROVEN` (`W0301`); a proof rejected
   by the kernel is `INVALID` (`E1006`).
+
+## 12. Ergonomic syntax
+
+Implemented sugar. Each form disappears before MIR: the compiler sees the
+existing constructs, so type checking, ownership, borrowing, diagnostics and
+native code generation are unchanged.
+
+### 12.1 `for` over integer ranges
+
+```q
+for i in 0..10 {
+    total += i;
+};
+for i in 0..=10 {        // inclusive
+    total += i;
+};
+```
+
+- `start` and `end` must be `Int`; `start..end` excludes `end`, `start..=end`
+  includes it.
+- The end bound is evaluated **once**, before the first iteration.
+- `i` is a fresh immutable `Int` binding scoped to the body; it does not exist
+  in the bound expressions and does not escape the loop.
+- `break` exits the loop; `continue` jumps to the increment, so it cannot
+  skip it (no accidental infinite loops).
+- Ranges are not values: they are only allowed in the `for` header.
+- Lowering: the body is lowered to an explicit MIR loop with a mutable
+  counter; there is no iterator object, allocation or dispatch.
+
+### 12.2 `loop`
+
+```q
+loop {
+    if done { break; };
+};
+```
+
+`loop { body }` is exactly `while true { body }` (same `break`/`continue`
+semantics and same MIR).
+
+### 12.3 `if let` and `while let`
+
+```q
+if let Some(x) = option {
+    use(x);
+} else {
+    fallback();
+};
+
+while let Some(x) = next() {
+    use(x);
+};
+```
+
+- `if let PAT = expr { A } else { B }` desugars to
+  `match expr { PAT => A, _ => B }` (the wildcard arm is `()` without `else`).
+- `while let PAT = expr { body }` desugars to
+  `while true { match expr { PAT => body, _ => break } }`; `expr` is
+  re-evaluated every iteration and `continue` re-tests it.
+- Patterns, bindings, exhaustiveness and diagnostics are the existing
+  `match` machinery.
+
+### 12.4 Compound assignment
+
+```q
+let mut x = 10;
+x += 5;   // x = x + 5, but the right-hand side is evaluated exactly once
+x -= 3;
+x *= 2;
+x /= 4;
+x %= 4;
+```
+
+- `place op= value;` desugars to `{ let #tmp = value; place = place op #tmp; }`
+  where `#tmp` is a hygienic name the lexer can never produce.
+- The operators are the arithmetic ones (`+= -= *= /= %=`); they inherit the
+  `Int`-only typing of `+ - * / %`.
+- The usual place rules apply: the root binding must be `mut` (`E0801`) and
+  writes through references require `&mut` (`E0917`).
+- There is no compound assignment for `&&`/`||` and no `++`/`--`.
+
+### 12.5 Compatibility notes
+
+- `for`, `in` and `loop` are now reserved keywords; identifiers using them
+  must be renamed. Nothing else in the existing grammar changed.
+- The desugared forms are what the AST dump shows; keep that in mind when
+  reading `quintry parse` output.
+- Unlike Python, there is no truthiness, no dynamic iteration protocol and no
+  `for` over collections yet: only integer ranges are iterable, because the
+  language has no collections or iterator traits.
+
+## 13. Output statements
+
+```q
+print(1);
+println(true);
+```
+
+- `print(value);` writes without a trailing newline, `println(value);` with one.
+- `print` and `println` are contextual: they are statements only when followed
+  by `(` at the start of a statement; otherwise they are ordinary identifiers.
+- Supported values are `Int`, `Bool` and `Text`; aggregates are rejected
+  (`E0304`).
+- The interpreter and the native backend produce identical output (tested by
+  the CLI integration tests). There is no formatting mini-language yet.
+
+## 14. Text
+
+- `"..."` is a `Text` literal (UTF-8; escapes are listed in §2).
+- `Text + Text` concatenates and yields `Text`. Both operands are read, not
+  moved; the result is a fresh immutable buffer.
+- `==` and `!=` compare `Text` contents. Ordering comparisons (`<`, `<=`, ...)
+  are not supported.
+- `print`/`println` accept `Text` in addition to `Int` and `Bool`.
+- `Text` is not `Copy`: assignment, function arguments and returns move it.
+  `&Text` / `&mut Text` borrow it. Read-only uses (`print`, comparisons, `+`)
+  do not move it.
+- Representation, memory management and native runtime behavior are documented
+  in DESIGN.md §19.
+
+## 15. Contracts
+
+```q
+fn divide(a: Int, b: Int) -> Int
+    requires b != 0
+    ensures result * b + a % b == a
+{
+    a / b
+}
+```
+
+- A function may carry any number of `requires` and `ensures` clauses between
+  its return type and its body, in any order.
+- Every clause must be a host `Bool` expression (`E0304` otherwise).
+- All `requires` clauses are assumed at entry; each `ensures` clause is a
+  separate verification obligation.
+- `result` is in scope only in `ensures` and denotes the returned value. It
+  shadows a parameter with the same name. `result` in a `requires` clause is an
+  unknown identifier (`E0301`).
+- Contracts are assertions, not code: assignments and `&mut` borrows inside
+  them are rejected (`E1008`).
+- Verification: each clause is abstracted into a QPT proposition. Boolean
+  structure (`&&`, `||`, `!`, `true`, `false`) is preserved; every other
+  predicate becomes an opaque atom. Identical atom text shares one atom only
+  when every local it mentions is provably unchanged by the body; otherwise
+  atoms are tagged `pre:`/`post:`, so a mutation can never make a
+  postcondition look like its precondition.
+- QPT decides the status: `VERIFIED` (the kernel accepted a proof),
+  `INVALID` (the kernel accepted a refutation of the goal), `UNPROVEN` (no
+  proof and no refutation were accepted - including a rejected candidate
+  proof, exhausted search or unsupported logic). Unproven contracts are
+  warnings (`W0302`); refuted ones are errors (`E1007`). A failed proof
+  attempt is never reported as `INVALID`.
+- `quintry check --explain` adds QRE explanations; QRE never changes a status.
+- Limitations: the kernel reasons propositionally only - no arithmetic,
+  equality theory, quantifiers or induction - and call-site precondition
+  discharge is not implemented yet.
+
+### 15.1 Call-site preconditions
+
+A call to a function with `requires` clauses creates a precondition
+obligation at the call site:
+
+```q
+fn positive(value: Int) -> Int requires value > 0 { value }
+
+fn main() {
+    let x = 5;
+    if x > 0 {
+        positive(x);   // verified: the branch fact is `(x > 0)`
+    };
+    positive(x);       // UNPROVEN: no fact is known here
+}
+```
+
+- The callee's clause is **substituted with the actual arguments** (by local
+  identity, never string replacement) and checked under the caller's valid
+  facts.
+- Caller facts are flow-sensitive: `requires` clauses hold at entry; `if`
+  conditions hold in the then branch and their negation in the else branch;
+  `while` conditions hold in the body. A fact is discarded as soon as a local
+  it mentions is assigned, mutably borrowed or possibly moved. Facts do not
+  escape branches or loops.
+- Statuses are the same as for contracts: `VERIFIED` (QPT accepted a proof),
+  `INVALID` (QPT accepted a refutation), `UNPROVEN` (neither).
+- Diagnostics: a refuted precondition is an error (`E1009`); an unproven one
+  is a warning (`W0303`).
+- Contract expressions are pure assertions: blocks, loops, `match`, `return`,
+  `break`, `continue`, assignment and `&mut` are rejected (`E1010`/`E1008`).
+
+## 16. Input
+
+```q
+let name = input();
+```
+
+- `input()` reads one line from standard input and returns it as `Text`
+  (the line ending is removed).
+- EOF yields empty text. A read error is a runtime error.
+- `input` is contextual: only `input()` in call position is the builtin;
+  otherwise it is an ordinary identifier.
+
+### 16.1 Interpolation and `to_string`
+
+```q
+let name = "Quintry";
+let version = 1;
+println("Welcome to {name}, version {version}!");
+println(to_string(40 + 2));   // also: to_string(true), to_string(text)
+```
+
+- A hole is `{name}` or `{name.field}`. Holes are converted with
+  `to_string` (`Int`, `Bool`, `Text`); other types are errors (`E0304`).
+- `{{` and `}}` produce literal braces. An unterminated or invalid hole
+  (`{`, `{}`, `{1}`, `{a + b}`) is an error (`E0207`).
+- Interpolation desugars at parse time to concatenation:
+  `"a {x} b"` is `"a " + to_string(x) + " b"`. There is no format-specifier
+  language, so formatting beyond rendering is not supported.
+- `to_string` and `input` are reserved in call position only.

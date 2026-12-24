@@ -1,0 +1,124 @@
+== ast ==
+(program
+  (enum @1:1-1:35 name="OptionInt"
+    (generics)
+    (variants
+      (variant @1:18-1:27 name="Some"
+        (field-types
+          (type-path @1:23-1:26 name="Int")))
+      (variant @1:29-1:33 name="None")))
+  (fn @3:1-22:2 name="main"
+    (generics)
+    (params)
+    (ret
+      (type-path @3:14-3:17 name="Int"))
+    (block @3:18-22:2
+      (let @4:5-4:23 mutable=true name="total"
+        (int @4:21-4:22 value=0))
+      (expr-stmt
+        (for @5:5-7:6 binding="i" inclusive=false
+          (start
+            (int @5:14-5:15 value=0))
+          (end
+            (int @5:17-5:18 value=3))
+          (block @5:19-7:6
+            (expr-stmt
+              (block @6:9-6:20
+                (let @6:18-6:19 mutable=false name="#desugar0"
+                  (path @6:18-6:19 name="i"))
+                (assign @6:9-6:20
+                  (target
+                    (path @6:9-6:14 name="total"))
+                  (value
+                    (binary @6:9-6:19 op="+"
+                      (path @6:9-6:14 name="total")
+                      (path @6:15-6:17 name="#desugar0")))))))))
+      (let @8:5-8:39 mutable=true name="item"
+        (call @8:20-8:38
+          (callee
+            (path @8:20-8:35 name="OptionInt::Some"))
+          (args
+            (int @8:36-8:37 value=2))))
+      (expr-stmt
+        (while @9:5-12:6
+          (condition
+            (bool @9:5-9:10 value=true))
+          (block @9:5-12:6
+            (tail
+              (match @9:5-12:6
+                (scrutinee
+                  (path @9:36-9:40 name="item"))
+                (arms
+                  (arm @9:15-12:6
+                    (pat-path @9:15-9:33
+                      (path @9:15-9:30 name="OptionInt::Some")
+                      (args
+                        (pat-path @9:31-9:32
+                          (path @9:31-9:32 name="n"))))
+                    (block @9:41-12:6
+                      (expr-stmt
+                        (block @10:9-10:20
+                          (let @10:18-10:19 mutable=false name="#desugar1"
+                            (path @10:18-10:19 name="n"))
+                          (assign @10:9-10:20
+                            (target
+                              (path @10:9-10:14 name="total"))
+                            (value
+                              (binary @10:9-10:19 op="+"
+                                (path @10:9-10:14 name="total")
+                                (path @10:15-10:17 name="#desugar1"))))))
+                      (assign @11:9-11:32
+                        (target
+                          (path @11:9-11:13 name="item"))
+                        (value
+                          (path @11:16-11:31 name="OptionInt::None")))))
+                  (arm @9:5-9:10
+                    (wildcard @9:5-9:10)
+                    (break @9:5-9:10))))))))
+      (expr-stmt
+        (while @13:5-15:6
+          (condition
+            (bool @13:5-13:9 value=true))
+          (block @13:10-15:6
+            (expr-stmt
+              (break @14:9-14:14)))))
+      (expr-stmt
+        (match @16:5-20:6
+          (scrutinee
+            (path @16:33-16:37 name="item"))
+          (arms
+            (arm @16:12-18:6
+              (pat-path @16:12-16:30
+                (path @16:12-16:27 name="OptionInt::Some")
+                (args
+                  (pat-path @16:28-16:29
+                    (path @16:28-16:29 name="n"))))
+              (block @16:38-18:6
+                (expr-stmt
+                  (block @17:9-17:20
+                    (let @17:18-17:19 mutable=false name="#desugar2"
+                      (path @17:18-17:19 name="n"))
+                    (assign @17:9-17:20
+                      (target
+                        (path @17:9-17:14 name="total"))
+                      (value
+                        (binary @17:9-17:19 op="+"
+                          (path @17:9-17:14 name="total")
+                          (path @17:15-17:17 name="#desugar2"))))))))
+            (arm @16:5-20:6
+              (wildcard @16:5-16:7)
+              (block @18:12-20:6
+                (expr-stmt
+                  (block @19:9-19:20
+                    (let @19:18-19:19 mutable=false name="#desugar3"
+                      (int @19:18-19:19 value=1))
+                    (assign @19:9-19:20
+                      (target
+                        (path @19:9-19:14 name="total"))
+                      (value
+                        (binary @19:9-19:19 op="+"
+                          (path @19:9-19:14 name="total")
+                          (path @19:15-19:17 name="#desugar3")))))))))))
+      (tail
+        (path @21:5-21:10 name="total")))))
+== diagnostics ==

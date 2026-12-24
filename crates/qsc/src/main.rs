@@ -12,7 +12,7 @@
 //!   quintry run <file>      validate and execute (interpreter by default)
 
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use qsc::ast::sexpr;
@@ -25,13 +25,42 @@ use qsc::mir::lower::lower;
 use qsc::mir::ownership::{OwnershipError, check_borrows, check_ownership};
 use qsc::mir::validate::{ValidatedProgram, validate};
 use qsc::parser::parse;
+use qsc::project::ProjectConfig;
 use qsc::qre;
 use qsc::sema::mono::{MonoLimits, monomorphize};
 use qsc::sema::{SemaDiagnostic, SemaOutput, SourceProvider, analyze};
 
-const USAGE: &str = "usage: quintry <lex|parse|check|hir|mir|codegen|run> <file>
-       quintry check [--explain] <file>
-       quintry run [--engine interpreter|cranelift] [--trace] <file>";
+const USAGE: &str = "usage: quintry <command> [options] <file>
+       run `quintry --help` for the command list";
+
+const HELP: &str = "\
+Quintry compiler and runner
+
+Usage:
+  quintry <command> [options] <file>
+
+Commands:
+  new <dir>                            create a project (quintry.toml + src/main.q)
+  check [--explain] <file-or-project>   type-check without executing
+  build <file-or-project>              compile and write a build artifact
+  run [--engine interpreter|cranelift] [--trace] <file-or-project>
+                                       compile and execute a program
+  lex <file>                           print the token stream
+  parse <file>                         print the AST
+  hir <file>                           print typed HIR (development)
+  mir <file>                           print MIR (development)
+  codegen <file>                       print Cranelift IR (development)
+
+Options:
+  -h, --help                           show this help
+  -V, --version                        show the version
+
+Examples:
+  quintry new hello
+  quintry check hello
+  quintry run hello
+  quintry check --explain hello/src/main.q
+";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Engine {
@@ -50,16 +79,45 @@ impl SourceProvider for FsProvider {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.as_slice() {
-        [cmd, file] if cmd.as_str() == "lex" => lex_file(file),
-        [cmd, file] if cmd.as_str() == "parse" => parse_file(file),
-        [cmd, rest @ ..] if cmd.as_str() == "check" => check_command(rest),
-        [cmd, file] if cmd.as_str() == "hir" => analyze_file(file, true, false),
-        [cmd, file] if cmd.as_str() == "mir" => mir_file(file),
-        [cmd, file] if cmd.as_str() == "codegen" => codegen_file(file),
-        [cmd, rest @ ..] if cmd.as_str() == "run" => run_command(rest),
+    let Some((command, rest)) = args.split_first() else {
+        eprintln!("{USAGE}");
+        return ExitCode::from(2);
+    };
+    match command.as_str() {
+        "-h" | "--help" | "help" => {
+            print!("{HELP}");
+            ExitCode::SUCCESS
+        }
+        "-V" | "--version" | "version" => {
+            println!("quintry {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
+        "new" => new_command(rest),
+        "check" => check_command(rest),
+        "build" => build_command(rest),
+        "run" => run_command(rest),
+        "lex" => single_file(rest, lex_file),
+        "parse" => single_file(rest, parse_file),
+        "hir" => single_file(rest, |file| analyze_file(file, true, false)),
+        "mir" => single_file(rest, mir_file),
+        "codegen" => single_file(rest, codegen_file),
+        other => {
+            eprintln!("error: unknown command `{other}`\n{USAGE}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+/// Dispatches a command that takes exactly one file argument.
+fn single_file(args: &[String], action: fn(&str) -> ExitCode) -> ExitCode {
+    match args {
+        [file] => action(file),
+        [] => {
+            eprintln!("error: no input file\n{USAGE}");
+            ExitCode::from(2)
+        }
         _ => {
-            eprintln!("{USAGE}");
+            eprintln!("error: unexpected argument `{}`", args[1]);
             ExitCode::from(2)
         }
     }
@@ -100,11 +158,17 @@ fn run_command(args: &[String]) -> ExitCode {
         index += 1;
     }
 
-    let Some(file) = file else {
+    let Some(argument) = file else {
         eprintln!("error: no input file\n{USAGE}");
         return ExitCode::from(2);
     };
-    run_file(file, trace, engine)
+    match resolve_input(argument) {
+        Ok(input) => run_file(&input.entry.to_string_lossy(), trace, engine),
+        Err(message) => {
+            eprintln!("error: {message}");
+            ExitCode::from(2)
+        }
+    }
 }
 
 fn read_source(path: &str) -> Option<String> {
@@ -493,7 +557,13 @@ fn check_command(args: &[String]) -> ExitCode {
         }
     }
     match file {
-        Some(file) => analyze_file(file, false, explain),
+        Some(argument) => match resolve_input(argument) {
+            Ok(input) => analyze_file(&input.entry.to_string_lossy(), false, explain),
+            Err(message) => {
+                eprintln!("error: {message}");
+                ExitCode::from(2)
+            }
+        },
         None => {
             eprintln!("error: no input file\n{USAGE}");
             ExitCode::from(2)
@@ -517,5 +587,475 @@ fn print_explanations(output: &SemaOutput) {
                 theorem.name
             ),
         }
+    }
+    for obligation in &output.contracts {
+        let module = obligation.module.0 as usize;
+        match (output.sources.get(module), output.hir.modules.get(module)) {
+            (Some(source), Some(module)) => {
+                let explanation = qre::explain_contract(obligation, source, &module.path);
+                eprint!("{}", explanation.render());
+            }
+            _ => eprintln!(
+                "explanation unavailable for contract on `{}`: unknown module",
+                obligation.function
+            ),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Projects
+// ---------------------------------------------------------------------------
+
+/// A resolved command input: the source file plus where build artifacts go.
+struct Input {
+    entry: PathBuf,
+    build_root: PathBuf,
+}
+
+/// Accepts a source file, a project directory (containing `quintry.toml`), or
+/// the manifest itself.
+fn resolve_input(argument: &str) -> Result<Input, String> {
+    let path = Path::new(argument);
+    let manifest = if path.is_dir() {
+        Some(path.join("quintry.toml"))
+    } else if path.file_name().is_some_and(|name| name == "quintry.toml") {
+        Some(path.to_path_buf())
+    } else {
+        None
+    };
+    match manifest {
+        Some(manifest) => {
+            let root = manifest.parent().unwrap_or(Path::new(".")).to_path_buf();
+            let config = ProjectConfig::load(&manifest)?;
+            Ok(Input {
+                entry: root.join(&config.entry),
+                build_root: root.join("build"),
+            })
+        }
+        // Plain file: unchanged behavior (`build/` in the working directory).
+        None => Ok(Input {
+            entry: path.to_path_buf(),
+            build_root: PathBuf::from("build"),
+        }),
+    }
+}
+
+fn new_command(args: &[String]) -> ExitCode {
+    let [target] = args else {
+        eprintln!("error: expected exactly one project directory\n{USAGE}");
+        return ExitCode::from(2);
+    };
+    match create_project(Path::new(target)) {
+        Ok(created) => {
+            println!("created project `{}`", created.display());
+            println!("  {}", created.join("quintry.toml").display());
+            println!("  {}", created.join("src/main.q").display());
+            println!("next: quintry run {}", created.display());
+            ExitCode::SUCCESS
+        }
+        Err(message) => {
+            eprintln!("error: {message}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn create_project(target: &Path) -> Result<PathBuf, String> {
+    let name = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| format!("invalid project path `{}`", target.display()))?;
+    validate_project_name(name)?;
+    if target.exists() {
+        return Err(format!("`{}` already exists", target.display()));
+    }
+
+    let result = (|| -> Result<(), String> {
+        let source_dir = target.join("src");
+        std::fs::create_dir_all(&source_dir)
+            .map_err(|error| format!("cannot create `{}`: {error}", source_dir.display()))?;
+        let manifest = format!(
+            "[project]\nname = \"{name}\"\nversion = \"{}\"\nentry = \"src/main.q\"\n",
+            ProjectConfig::DEFAULT_VERSION
+        );
+        std::fs::write(target.join("quintry.toml"), manifest)
+            .map_err(|error| format!("cannot write quintry.toml: {error}"))?;
+        std::fs::write(source_dir.join("main.q"), starter_program(name))
+            .map_err(|error| format!("cannot write src/main.q: {error}"))
+    })();
+
+    match result {
+        Ok(()) => Ok(target.to_path_buf()),
+        Err(message) => {
+            // Do not leave a half-created project behind.
+            let _ = std::fs::remove_dir_all(target);
+            Err(message)
+        }
+    }
+}
+
+/// A conservative, portable directory name: no separators, no `.`/`..`, no
+/// Windows-reserved device names, no trailing dot or space.
+fn validate_project_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("the project name must not be empty".to_string());
+    }
+    if name == "." || name == ".." {
+        return Err(format!("`{name}` is not a valid project name"));
+    }
+    let starts_well = name
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !starts_well {
+        return Err(format!(
+            "the project name `{name}` must start with a letter, digit or `_`"
+        ));
+    }
+    if let Some(bad) = name
+        .chars()
+        .find(|c| !(c.is_ascii_alphanumeric() || *c == '_' || *c == '-'))
+    {
+        return Err(format!(
+            "the project name `{name}` contains `{bad}`; use letters, digits, `_` or `-`"
+        ));
+    }
+    if name.ends_with('.') || name.ends_with(' ') {
+        return Err(format!(
+            "the project name `{name}` must not end with `.` or a space"
+        ));
+    }
+    const RESERVED: &[&str] = &[
+        "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
+        "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+    ];
+    let stem = name.split('.').next().unwrap_or(name).to_ascii_lowercase();
+    if RESERVED.contains(&stem.as_str()) {
+        return Err(format!("the project name `{name}` is reserved on Windows"));
+    }
+    Ok(())
+}
+
+fn starter_program(name: &str) -> String {
+    format!(
+        "fn greet(name: Text) -> Text {{\n    \"Hello, \" + name + \"!\"\n}}\n\nfn main() {{\n    println(greet(\"{name}\"));\n}}\n"
+    )
+}
+
+fn build_command(args: &[String]) -> ExitCode {
+    let [argument] = args else {
+        eprintln!("error: expected exactly one file or project\n{USAGE}");
+        return ExitCode::from(2);
+    };
+    let input = match resolve_input(argument) {
+        Ok(input) => input,
+        Err(message) => {
+            eprintln!("error: {message}");
+            return ExitCode::from(2);
+        }
+    };
+    let entry = input.entry.to_string_lossy().into_owned();
+    let stem = Path::new(&entry)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("program")
+        .to_string();
+    let build_root = input.build_root;
+    with_validated_mir(&entry, move |output, validated| {
+        let compiled = match codegen::aot::compile_object(validated) {
+            Ok(compiled) => compiled,
+            Err(errors) => {
+                report_codegen_errors(&output.sources, &output.hir.modules, &errors);
+                return ExitCode::FAILURE;
+            }
+        };
+        if let Err(error) = std::fs::create_dir_all(&build_root) {
+            eprintln!("error: cannot create `{}`: {error}", build_root.display());
+            return ExitCode::FAILURE;
+        }
+        let object = build_root.join(format!("{stem}.o"));
+        if let Err(error) = std::fs::write(&object, &compiled.object) {
+            eprintln!("error: cannot write `{}`: {error}", object.display());
+            return ExitCode::FAILURE;
+        }
+        let executable = build_root.join(executable_name(&stem));
+        match link_program(&object, &executable) {
+            Ok(()) => {
+                println!("built {}", executable.display());
+                ExitCode::SUCCESS
+            }
+            Err(message) => {
+                eprintln!("error: {message}");
+                ExitCode::FAILURE
+            }
+        }
+    })
+}
+
+/// Platform executable name for a build artifact.
+fn executable_name(stem: &str) -> String {
+    if cfg!(windows) {
+        format!("{stem}.exe")
+    } else {
+        stem.to_string()
+    }
+}
+
+/// The runtime static library shipped next to the compiler (or `QUINTRY_RT`).
+fn runtime_archive() -> Result<PathBuf, String> {
+    if let Some(path) = std::env::var_os("QUINTRY_RT") {
+        let path = PathBuf::from(path);
+        if path.is_file() {
+            return Ok(path);
+        }
+        return Err(format!(
+            "QUINTRY_RT points to `{}`, which does not exist",
+            path.display()
+        ));
+    }
+    let executable = std::env::current_exe()
+        .map_err(|error| format!("cannot locate the compiler executable: {error}"))?;
+    let directory = executable
+        .parent()
+        .ok_or_else(|| "the compiler executable has no directory".to_string())?;
+    for name in ["libquintry_rt.a", "quintry_rt.lib"] {
+        let candidate = directory.join(name);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    Err(format!(
+        "cannot find the Quintry runtime library next to `{}`; set QUINTRY_RT",
+        executable.display()
+    ))
+}
+
+/// The target triple this compiler installation belongs to, from the Cargo
+/// layout (`target/<triple>/<profile>/quintry`). `QUINTRY_TARGET` overrides it.
+fn detected_target() -> Option<String> {
+    if let Ok(target) = std::env::var("QUINTRY_TARGET") {
+        return Some(target);
+    }
+    let executable = std::env::current_exe().ok()?;
+    let directory = executable.parent()?;
+    // Distribution layout first: quintry-<version>-<triple>/quintry. Archive
+    // names drop the redundant `-unknown-` component (x86_64-linux-musl);
+    // map it back to the real triple (x86_64-unknown-linux-musl).
+    if let Some(name) = directory.file_name().and_then(|n| n.to_str())
+        && let Some(rest) = name.strip_prefix("quintry-")
+        && let Some((_, triple)) = rest.split_once('-')
+    {
+        let restored = restore_unknown_component(triple);
+        if is_triple_like(&restored) {
+            return Some(restored);
+        }
+    }
+    // Cargo layout: target/<triple>/<profile>/quintry. Require the literal
+    // `target` directory so an arbitrary dashed directory name (an extraction
+    // folder, say) can never be mistaken for a triple.
+    if directory
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.file_name())
+        .is_some_and(|n| n == "target")
+        && let Some(triple) = directory
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+        && is_triple_like(triple)
+    {
+        return Some(triple.to_string());
+    }
+    None
+}
+
+/// Maps a distribution display triple (`x86_64-linux-musl`) back to the real
+/// Rust triple (`x86_64-unknown-linux-musl`); other inputs are unchanged.
+fn restore_unknown_component(triple: &str) -> String {
+    let parts: Vec<&str> = triple.split('-').collect();
+    if parts.len() >= 3 && parts[1] == "linux" {
+        let mut restored = Vec::with_capacity(parts.len() + 1);
+        restored.push(parts[0]);
+        restored.push("unknown");
+        restored.extend(&parts[1..]);
+        restored.join("-")
+    } else {
+        triple.to_string()
+    }
+}
+
+/// Whether `text` looks like a target triple: a known architecture followed
+/// by at least two more `-`-separated components.
+fn is_triple_like(text: &str) -> bool {
+    let mut parts = text.split('-');
+    let Some(arch) = parts.next() else {
+        return false;
+    };
+    const ARCHES: &[&str] = &[
+        "x86_64",
+        "aarch64",
+        "i686",
+        "i586",
+        "riscv64",
+        "riscv32",
+        "arm",
+        "armv7",
+        "thumbv7em",
+        "thumbv7m",
+        "thumbv6m",
+        "powerpc64",
+        "powerpc64le",
+        "s390x",
+        "loongarch64",
+    ];
+    ARCHES.contains(&arch) && parts.count() >= 2
+}
+
+fn in_path(program: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|paths| {
+        std::env::split_paths(&paths).any(|directory| directory.join(program).is_file())
+    })
+}
+
+/// The real C entry point for an AOT executable: it calls the generated
+/// `quintry_main` and exits with its code.
+const MAIN_SHIM: &str = "\
+unsafe extern \"C\" {
+    fn quintry_main() -> i32;
+}
+
+fn main() {
+    // SAFETY: `quintry_main` is generated and linked into this executable.
+    let code = unsafe { quintry_main() };
+    std::process::exit(code);
+}
+";
+
+/// Finds the Windows resource compiler (`rc.exe`): `$RC`, then `PATH`, then
+/// the Windows Kits layout. Used only to embed the program icon.
+#[cfg(windows)]
+fn find_rc() -> Option<PathBuf> {
+    if let Ok(rc) = std::env::var("RC") {
+        let candidate = PathBuf::from(rc);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    if let Ok(paths) = std::env::var("PATH") {
+        for directory in std::env::split_paths(&paths) {
+            let candidate = directory.join("rc.exe");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(r"C:\Program Files (x86)\Windows Kits\10\bin") {
+        for entry in entries.flatten() {
+            let candidate = entry.path().join("x64").join("rc.exe");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// Links the generated object with the Quintry runtime into an executable.
+///
+/// `rustc` drives the link so the platform CRT/libc details are exactly those
+/// of the host toolchain; the object and runtime archive are passed as native
+/// inputs. A Rust toolchain is therefore required by `build` in this release
+/// (documented in RELEASE_1_0.md).
+fn link_program(object: &Path, output: &Path) -> Result<(), String> {
+    let archive = runtime_archive()?;
+    let work = object
+        .parent()
+        .ok_or_else(|| "the object file has no directory".to_string())?;
+    let shim = work.join("_quintry_main.rs");
+    std::fs::write(&shim, MAIN_SHIM)
+        .map_err(|error| format!("cannot write `{}`: {error}", shim.display()))?;
+
+    // On Windows, embed the Quintry icon into the produced program when the
+    // resource compiler and the shipped .ico are available (best effort: the
+    // executable is fully functional without it).
+    #[allow(unused_mut)]
+    let mut icon_resource: Option<PathBuf> = None;
+    #[cfg(windows)]
+    if let Some(rc) = find_rc() {
+        let icon = archive
+            .parent()
+            .map(|directory| directory.join("quintry.ico"))
+            .filter(|path| path.is_file());
+        if let Some(icon) = icon {
+            let rc_file = work.join("_quintry_icon.rc");
+            let resource = work.join("_quintry_icon.res");
+            if std::fs::write(
+                &rc_file,
+                format!(
+                    "1 ICON \"{}\"\n",
+                    icon.display().to_string().replace('\\', "/")
+                ),
+            )
+            .is_ok()
+                && std::process::Command::new(&rc)
+                    .args([
+                        "/nologo",
+                        "/fo",
+                        &resource.to_string_lossy(),
+                        &rc_file.to_string_lossy(),
+                    ])
+                    .status()
+                    .is_ok_and(|status| status.success())
+            {
+                icon_resource = Some(resource);
+            }
+        }
+    }
+
+    let mut command = std::process::Command::new("rustc");
+    command
+        .arg("--edition")
+        .arg("2024")
+        .arg(&shim)
+        .arg("-C")
+        .arg(format!("link-arg={}", object.display()))
+        // After the object, so the archive resolves its symbols.
+        .arg("-C")
+        .arg(format!("link-arg={}", archive.display()))
+        .arg("-o")
+        .arg(output)
+        .arg("-C")
+        .arg("debuginfo=0");
+    if let Some(resource) = &icon_resource {
+        command
+            .arg("-C")
+            .arg(format!("link-arg={}", resource.display()));
+    }
+    if let Some(target) = detected_target() {
+        command.arg("--target").arg(target);
+    }
+    if !cfg!(windows) && !in_path("cc") {
+        // No C toolchain: use the rustup-shipped lld and self-contained CRTs.
+        command
+            .arg("-C")
+            .arg("linker=rust-lld")
+            .arg("-C")
+            .arg("link-self-contained=yes");
+    }
+
+    let result = command
+        .output()
+        .map_err(|error| format!("cannot run rustc: {error}"))?;
+    if result.status.success() {
+        // The shim is an intermediate, not a build artifact.
+        let _ = std::fs::remove_file(&shim);
+        Ok(())
+    } else {
+        Err(format!(
+            "linking `{}` failed:\n{}",
+            output.display(),
+            String::from_utf8_lossy(&result.stderr)
+        ))
     }
 }

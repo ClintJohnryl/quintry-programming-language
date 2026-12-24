@@ -31,6 +31,8 @@ pub enum ExplanationCategory {
     ConjunctionFailure,
     /// The kernel required or established a disjunction.
     DisjunctionFailure,
+    /// QPT proved that a contract's postcondition cannot hold.
+    ContractRefuted,
     /// The proof and the goal are different propositions.
     PropositionMismatch,
     /// An assumption name or index could not be resolved.
@@ -50,6 +52,7 @@ impl ExplanationCategory {
             ExplanationCategory::ImplicationFailure => "implication-failure",
             ExplanationCategory::ConjunctionFailure => "conjunction-failure",
             ExplanationCategory::DisjunctionFailure => "disjunction-failure",
+            ExplanationCategory::ContractRefuted => "contract-refuted",
             ExplanationCategory::PropositionMismatch => "proposition-mismatch",
             ExplanationCategory::AssumptionFailure => "assumption-failure",
             ExplanationCategory::FalsehoodElimination => "falsehood-elimination",
@@ -61,9 +64,10 @@ impl ExplanationCategory {
 /// A deterministic explanation of one theorem's verification result.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Explanation {
-    /// Copied from the theorem report; QRE never assigns it.
+    /// Copied from the report; QRE never assigns it.
     pub status: qpt::VerificationStatus,
-    pub theorem: String,
+    /// The explained subject: a theorem name or a function contract.
+    pub subject: String,
     pub category: ExplanationCategory,
     pub summary: String,
     /// Structured context (expected/actual/assumptions/rule details).
@@ -78,9 +82,9 @@ impl Explanation {
     /// Stable multi-line rendering used by the CLI.
     pub fn render(&self) -> String {
         let mut text = format!(
-            "explanation[{}]: theorem `{}` ({})\n",
+            "explanation[{}]: {} ({})\n",
             self.category.as_str(),
-            self.theorem,
+            self.subject,
             self.status
         );
         if let Some(location) = &self.location {
@@ -103,4 +107,14 @@ impl Explanation {
 /// anything. `source` and `file` are used only to render locations.
 pub fn explain(theorem: &TheoremCheck, source: &str, file: &str) -> Explanation {
     explain::explain(theorem, source, file)
+}
+
+/// Explains a contract obligation. Like [`explain`], it only reads the
+/// report: the status is copied and can never be changed here.
+pub fn explain_contract(
+    obligation: &crate::sema::contracts::ContractObligation,
+    source: &str,
+    file: &str,
+) -> Explanation {
+    explain::explain_contract(obligation, source, file)
 }

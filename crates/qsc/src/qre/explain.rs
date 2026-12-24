@@ -11,6 +11,7 @@ use qpt::{ExpectedShape, KernelError, Prop, VerificationStatus};
 use super::suggest;
 use super::{Explanation, ExplanationCategory};
 use crate::diag::{LineIndex, Severity, Span};
+use crate::sema::contracts::ContractObligation;
 use crate::sema::elaborate::{ProofEvent, TheoremCheck};
 
 pub fn explain(theorem: &TheoremCheck, source: &str, file: &str) -> Explanation {
@@ -29,7 +30,7 @@ fn location(source: &str, file: &str, span: Span) -> String {
 fn verified(theorem: &TheoremCheck, source: &str, file: &str) -> Explanation {
     Explanation {
         status: theorem.status,
-        theorem: theorem.name.clone(),
+        subject: format!("theorem `{}`", theorem.name),
         category: ExplanationCategory::Verified,
         summary: format!(
             "the QPT kernel accepted the proof of `{}`.",
@@ -111,7 +112,7 @@ fn invalid(theorem: &TheoremCheck, source: &str, file: &str) -> Explanation {
 
     Explanation {
         status: theorem.status,
-        theorem: theorem.name.clone(),
+        subject: format!("theorem `{}`", theorem.name),
         category,
         summary: match &error {
             Some(error) => format!("the QPT kernel rejected the proof: {error}"),
@@ -137,7 +138,7 @@ fn unproven(theorem: &TheoremCheck, source: &str, file: &str) -> Explanation {
         };
         return Explanation {
             status: theorem.status,
-            theorem: theorem.name.clone(),
+            subject: format!("theorem `{}`", theorem.name),
             category,
             summary: format!("the proof could not be elaborated: {}", diagnostic.message),
             details: vec![format!(
@@ -152,12 +153,133 @@ fn unproven(theorem: &TheoremCheck, source: &str, file: &str) -> Explanation {
 
     Explanation {
         status: theorem.status,
-        theorem: theorem.name.clone(),
+        subject: format!("theorem `{}`", theorem.name),
         category: ExplanationCategory::Unproven,
         summary: "no proof was supplied, so the theorem is UNPROVEN.".to_string(),
         details: vec!["the kernel has not seen a proof for this theorem".to_string()],
         location: Some(location(source, file, theorem.span)),
         suggestion: Some("supply a proof block for this theorem".to_string()),
+    }
+}
+
+/// Explains a contract obligation.
+///
+/// The status is copied from the obligation; QRE never assigns or changes it,
+/// and the suggestion is never presented as a verified fix.
+pub fn explain_contract(obligation: &ContractObligation, source: &str, file: &str) -> Explanation {
+    let call = obligation.call_site.as_ref();
+    let mut details = Vec::new();
+    if let Some(call) = call {
+        details.push(format!("call to `{}`", call.callee));
+        details.push(format!(
+            "precondition declared at {}",
+            call.contract_location
+        ));
+    }
+    if obligation.assumptions.is_empty() {
+        details.push(if call.is_some() {
+            "no caller assumptions are available".to_string()
+        } else {
+            "no preconditions are assumed".to_string()
+        });
+    } else {
+        for assumption in &obligation.assumptions {
+            details.push(format!("assumes: `{assumption}`"));
+        }
+    }
+    details.push(format!("goal: `{}`", obligation.goal));
+    if let Some(countermodel) = &obligation.countermodel {
+        details.push(format!(
+            "countermodel (explanatory only, not a status): {countermodel}"
+        ));
+    }
+    if obligation.vacuous {
+        details.push(
+            "the preconditions are inconsistent: QPT proved ⊥ from them, so this outcome is vacuous"
+                .to_string(),
+        );
+    }
+    if let Some(error) = &obligation.kernel_error {
+        if obligation.status == VerificationStatus::Unproven {
+            details.push(format!(
+                "the last candidate proof was rejected by QPT (not evidence of invalidity): {error}"
+            ));
+        } else {
+            details.push(format!("QPT kernel: {error}"));
+        }
+    }
+
+    let (category, summary, suggestion) = match obligation.status {
+        VerificationStatus::Verified => (
+            ExplanationCategory::Verified,
+            if call.is_some() {
+                format!(
+                    "QPT accepted a proof of the precondition `{}` at this call.",
+                    obligation.goal
+                )
+            } else {
+                format!(
+                    "QPT accepted a proof of the postcondition `{}`.",
+                    obligation.goal
+                )
+            },
+            None,
+        ),
+        VerificationStatus::Invalid if obligation.refuted => (
+            ExplanationCategory::ContractRefuted,
+            if call.is_some() {
+                format!(
+                    "QPT accepted a refutation: the precondition `{}` cannot hold at this call.",
+                    obligation.goal
+                )
+            } else {
+                format!(
+                    "QPT accepted a refutation: `{}` cannot hold under the preconditions.",
+                    obligation.goal
+                )
+            },
+            Some(if call.is_some() {
+                "this call cannot satisfy the precondition: change the arguments or strengthen the caller's assumptions".to_string()
+            } else {
+                "strengthen the `requires` clauses or weaken the `ensures` clause".to_string()
+            }),
+        ),
+        // Defensive: INVALID is only assigned from an accepted refutation, so
+        // this branch means the record itself is inconsistent.
+        VerificationStatus::Invalid => (
+            ExplanationCategory::PropositionMismatch,
+            "the obligation is INVALID but no refutation evidence was recorded.".to_string(),
+            Some("this is inconsistent with the verification record: report it as a compiler bug".to_string()),
+        ),
+        VerificationStatus::Unproven => (
+            ExplanationCategory::Unproven,
+            format!(
+                "no QPT proof or refutation was found for `{}`.",
+                obligation.goal
+            ),
+            Some(
+                "this is UNPROVEN, not verified: add `requires` clauses that entail it, or simplify the expression"
+                    .to_string(),
+            ),
+        ),
+    };
+
+    Explanation {
+        status: obligation.status,
+        subject: match call {
+            Some(call) => format!("call to `{}` (requires[{}])", call.callee, obligation.index),
+            None => format!(
+                "contract `{}::{}[{}]`",
+                obligation.function,
+                obligation.kind.as_str(),
+                obligation.index
+            ),
+        },
+        category,
+        summary,
+        details,
+        location: Some(location(source, file, obligation.span)),
+        suggestion,
     }
 }
 
@@ -412,6 +534,176 @@ mod tests {
     fn explanations_are_deterministic() {
         let source = "theorem t(A: prop): A && A { assume a: A; exact a; }";
         assert_eq!(explain_source(source), explain_source(source));
+    }
+
+    #[test]
+    fn contract_explanations_copy_the_status_and_are_deterministic() {
+        for (source, expected) in [
+            (
+                "fn f(a: Bool) requires a ensures a { }",
+                ExplanationCategory::Verified,
+            ),
+            (
+                "fn f(a: Bool, b: Bool) ensures b { }",
+                ExplanationCategory::Unproven,
+            ),
+            (
+                "fn f() ensures false { }",
+                ExplanationCategory::ContractRefuted,
+            ),
+        ] {
+            let out = crate::test_support::analyze_one(source);
+            let obligation = &out.contracts[0];
+            let first = explain_contract(obligation, &out.sources[0], "main.q");
+            let second = explain_contract(obligation, &out.sources[0], "main.q");
+            assert_eq!(first, second);
+            // The status is exactly the report's, never reassigned.
+            assert_eq!(first.status, obligation.status);
+            assert_eq!(first.category, expected, "{source}: {}", first.render());
+        }
+    }
+
+    fn fabricated_contract(
+        status: VerificationStatus,
+        kernel_error: Option<KernelError>,
+        refuted: bool,
+    ) -> ContractObligation {
+        ContractObligation {
+            function: "f".to_string(),
+            module: crate::hir::ModuleId(0),
+            kind: crate::sema::contracts::ContractKind::Ensures,
+            index: 0,
+            span: crate::diag::Span::default(),
+            expression: "b".to_string(),
+            assumptions: Vec::new(),
+            context: qpt::Context::new(),
+            goal: qpt::Prop::Atom("b".to_string()),
+            status,
+            kernel_error,
+            proof: None,
+            refuted,
+            vacuous: false,
+            countermodel: None,
+            call_site: None,
+        }
+    }
+
+    #[test]
+    fn qre_cannot_change_contract_statuses() {
+        for source in [
+            "fn f(a: Bool) requires a ensures a { }",
+            "fn f(a: Bool, b: Bool) ensures b { }",
+            "fn f() ensures false { }",
+        ] {
+            let out = crate::test_support::analyze_one(source);
+            for obligation in &out.contracts {
+                let explanation = explain_contract(obligation, &out.sources[0], "main.q");
+                // Copied, never upgraded or downgraded.
+                assert_eq!(explanation.status, obligation.status);
+            }
+        }
+    }
+
+    #[test]
+    fn rejected_proofs_and_refutations_are_explained_differently() {
+        let rejected = explain_contract(
+            &fabricated_contract(
+                VerificationStatus::Unproven,
+                Some(KernelError::UnknownAssumption {
+                    index: 0,
+                    context_len: 0,
+                }),
+                false,
+            ),
+            "",
+            "main.q",
+        );
+        assert_eq!(rejected.status, VerificationStatus::Unproven);
+        assert!(!rejected.summary.contains("accepted a refutation"));
+        assert!(
+            rejected
+                .details
+                .iter()
+                .any(|detail| detail.contains("not evidence of invalidity")),
+            "{:?}",
+            rejected.details
+        );
+
+        let refuted = explain_contract(
+            &fabricated_contract(VerificationStatus::Invalid, None, true),
+            "",
+            "main.q",
+        );
+        assert_eq!(refuted.status, VerificationStatus::Invalid);
+        assert!(
+            refuted.summary.contains("refutation"),
+            "{}",
+            refuted.summary
+        );
+    }
+
+    #[test]
+    fn call_site_explanations_are_deterministic_and_copy_the_status() {
+        let out = crate::test_support::analyze_one(
+            "fn positive(value: Int) requires value > 0 { } \
+             fn main() { let x = 5; if x > 0 { positive(x); }; positive(x); }",
+        );
+        let calls: Vec<_> = out
+            .contracts
+            .iter()
+            .filter(|obligation| obligation.call_site.is_some())
+            .collect();
+        assert_eq!(calls.len(), 2);
+        for obligation in calls {
+            let first = explain_contract(obligation, &out.sources[0], "main.q");
+            let second = explain_contract(obligation, &out.sources[0], "main.q");
+            assert_eq!(first, second);
+            assert_eq!(first.status, obligation.status);
+            assert!(
+                first.subject.contains("call to `positive`"),
+                "{}",
+                first.subject
+            );
+            assert!(
+                first
+                    .details
+                    .iter()
+                    .any(|detail| detail.contains("precondition declared at")),
+                "{:?}",
+                first.details
+            );
+        }
+    }
+
+    #[test]
+    fn vacuous_outcomes_are_explained() {
+        let out =
+            crate::test_support::analyze_one("fn f(a: Bool) requires a requires !a ensures a { }");
+        let explanation = explain_contract(&out.contracts[0], &out.sources[0], "main.q");
+        assert_eq!(explanation.status, VerificationStatus::Verified);
+        assert!(
+            explanation
+                .details
+                .iter()
+                .any(|detail| detail.contains("vacuous")),
+            "{:?}",
+            explanation.details
+        );
+    }
+
+    #[test]
+    fn contract_explanations_report_countermodels_but_never_authorize() {
+        let out = crate::test_support::analyze_one("fn f(a: Bool, b: Bool) ensures b { }");
+        let explanation = explain_contract(&out.contracts[0], &out.sources[0], "main.q");
+        assert_eq!(explanation.status, VerificationStatus::Unproven);
+        assert!(!explanation.summary.contains("accepted"));
+        assert!(
+            explanation
+                .details
+                .iter()
+                .any(|detail| detail.contains("countermodel"))
+        );
+        assert!(explanation.suggestion.is_some());
     }
 
     #[test]

@@ -292,6 +292,10 @@ impl Lowerer<'_> {
                     builder.local_map.insert(stmt.local, local);
                     self.lower_into(builder, &stmt.init, local);
                 }
+                HirStmt::Print(stmt) => {
+                    let operand = self.lower_read_operand(builder, &stmt.value);
+                    builder.print(operand, stmt.newline, stmt.span);
+                }
                 HirStmt::Expr(expr) => {
                     self.lower_expr(builder, expr);
                 }
@@ -338,6 +342,13 @@ impl Lowerer<'_> {
             }
             HirExprKind::Str(value) => {
                 self.assign_const(builder, dest, ConstValue::Text(value.clone()), expr.span);
+            }
+            HirExprKind::Input => {
+                builder.assign(Place::local(dest), Rvalue::Input, expr.span);
+            }
+            HirExprKind::ToText(inner) => {
+                let operand = self.lower_read_operand(builder, inner);
+                builder.assign(Place::local(dest), Rvalue::ToText(operand), expr.span);
             }
             HirExprKind::Local(local) => {
                 let Some(source) = builder.local_map.get(local).copied() else {
@@ -463,6 +474,16 @@ impl Lowerer<'_> {
             HirExprKind::While { cond, body } => {
                 self.lower_while(builder, dest, cond, body, expr.span)
             }
+            HirExprKind::For {
+                local,
+                start,
+                end,
+                inclusive,
+                body,
+                ..
+            } => self.lower_for(
+                builder, dest, *local, start, end, *inclusive, body, expr.span,
+            ),
             HirExprKind::Match { scrutinee, arms } => {
                 self.lower_match(builder, dest, scrutinee, arms, expr.span)
             }
@@ -549,15 +570,31 @@ impl Lowerer<'_> {
                 }
             },
             HirExprKind::Binary { op, lhs, rhs } => {
-                let lhs = self.lower_expr(builder, lhs);
-                let rhs = self.lower_expr(builder, rhs);
-                builder.assign(
-                    Place::local(dest),
-                    Rvalue::Binary(
-                        bin_op(*op),
+                // Comparisons and Text concatenation only read their operands;
+                // `Text` is not `Copy`, so evaluating it as a value would move
+                // it. Concatenation always allocates a new buffer, so there is
+                // nothing to gain from consuming the inputs.
+                let reads_operands =
+                    matches!(op, crate::ast::BinaryOp::Eq | crate::ast::BinaryOp::Ne)
+                        || (matches!(op, crate::ast::BinaryOp::Add)
+                            && (lhs.ty == crate::hir::Type::Text
+                                || rhs.ty == crate::hir::Type::Text));
+                let (left, right) = if reads_operands {
+                    (
+                        self.lower_read_operand(builder, lhs),
+                        self.lower_read_operand(builder, rhs),
+                    )
+                } else {
+                    let lhs = self.lower_expr(builder, lhs);
+                    let rhs = self.lower_expr(builder, rhs);
+                    (
                         Operand::Move(Place::local(lhs)),
                         Operand::Move(Place::local(rhs)),
-                    ),
+                    )
+                };
+                builder.assign(
+                    Place::local(dest),
+                    Rvalue::Binary(bin_op(*op), left, right),
                     expr.span,
                 );
             }
@@ -725,8 +762,127 @@ impl Lowerer<'_> {
         }
     }
 
+    /// Lowers `for i in start..end { body }` to an explicit CFG. The end bound
+    /// is evaluated once before the loop; `continue` jumps to the increment
+    /// (not the header), so it cannot skip it; `break` jumps to the exit.
+    #[allow(clippy::too_many_arguments)]
+    fn lower_for(
+        &mut self,
+        builder: &mut FnBuilder,
+        dest: LocalId,
+        binding: HirLocalIdAlias,
+        start: &HirExpr,
+        end: &HirExpr,
+        inclusive: bool,
+        body: &HirBlock,
+        span: Span,
+    ) {
+        let counter = builder.push_local("#counter", MirType::Int, true, span);
+        self.lower_into(builder, start, counter);
+        let end_local = builder.push_local("#end", MirType::Int, false, span);
+        self.lower_into(builder, end, end_local);
+        // The body's `i` reads the counter; the increment is compiler-internal.
+        builder.local_map.insert(binding, counter);
+
+        let head = builder.new_block();
+        let body_bb = builder.new_block();
+        let step = builder.new_block();
+        let exit = builder.new_block();
+
+        builder.terminate(TerminatorKind::Goto(head), span);
+        builder.switch_to(head);
+        builder.unreachable = false;
+        let cond = builder.push_local("", MirType::Bool, false, span);
+        builder.assign(
+            Place::local(cond),
+            Rvalue::Binary(
+                if inclusive { BinOp::Le } else { BinOp::Lt },
+                Operand::Copy(Place::local(counter)),
+                Operand::Copy(Place::local(end_local)),
+            ),
+            span,
+        );
+        builder.terminate(
+            TerminatorKind::Branch {
+                cond: Operand::Move(Place::local(cond)),
+                then_block: body_bb,
+                else_block: exit,
+            },
+            span,
+        );
+
+        builder.switch_to(body_bb);
+        builder.unreachable = false;
+        builder.loops.push(LoopTargets {
+            break_to: exit,
+            continue_to: step,
+        });
+        let unit = builder.push_local("", MirType::Unit, false, body.span);
+        self.lower_block_into(builder, body, unit);
+        builder.loops.pop();
+        if !builder.unreachable {
+            builder.terminate(TerminatorKind::Goto(step), body.span);
+        }
+
+        builder.switch_to(step);
+        builder.unreachable = false;
+        if inclusive {
+            // `counter <= end` allows the last iteration at `Int::MAX`;
+            // incrementing there would overflow, so exit instead.
+            let done = builder.push_local("", MirType::Bool, false, span);
+            builder.assign(
+                Place::local(done),
+                Rvalue::Binary(
+                    BinOp::Eq,
+                    Operand::Copy(Place::local(counter)),
+                    Operand::Copy(Place::local(end_local)),
+                ),
+                span,
+            );
+            let increment = builder.new_block();
+            builder.terminate(
+                TerminatorKind::Branch {
+                    cond: Operand::Move(Place::local(done)),
+                    then_block: exit,
+                    else_block: increment,
+                },
+                span,
+            );
+            builder.switch_to(increment);
+            builder.unreachable = false;
+        }
+        builder.assign(
+            Place::local(counter),
+            Rvalue::Binary(
+                BinOp::Add,
+                Operand::Copy(Place::local(counter)),
+                Operand::Const(ConstValue::Int(1)),
+            ),
+            span,
+        );
+        builder.terminate(TerminatorKind::Goto(head), span);
+
+        builder.switch_to(exit);
+        builder.unreachable = false;
+        if builder.locals[dest.0 as usize].ty == MirType::Unit {
+            self.assign_const(builder, dest, ConstValue::Unit, span);
+        }
+    }
+
     /// Maps a resolved HIR place to a MIR place.
     /// Lowers a place expression (a local or a field chain) to a MIR place.
+    /// Lowers an expression for a read-only use (`print`, `==`). A place is
+    /// read without being moved; a temporary is lowered normally.
+    fn lower_read_operand(&mut self, builder: &mut FnBuilder, expr: &HirExpr) -> Operand {
+        if let Some(place) = self.lower_place_expr(builder, expr) {
+            // `Copy` is the read convention here: every ownership pass treats
+            // it as a non-consuming use, even for non-`Copy` types like `Text`.
+            return Operand::Copy(place);
+        }
+        let local = self.lower_expr(builder, expr);
+        read_operand(&self.adts, builder, local)
+    }
+
     fn lower_place_expr(&self, builder: &FnBuilder, expr: &HirExpr) -> Option<Place> {
         match &expr.kind {
             HirExprKind::Local(local) => {
@@ -1086,6 +1242,15 @@ impl FnBuilder {
         debug_assert!(!self.terminated[index], "statement after terminator");
         self.blocks[index].statements.push(Statement {
             kind: StatementKind::Assign(place, rvalue),
+            span,
+        });
+    }
+
+    fn print(&mut self, value: Operand, newline: bool, span: Span) {
+        let index = self.current.0 as usize;
+        debug_assert!(!self.terminated[index], "statement after terminator");
+        self.blocks[index].statements.push(Statement {
+            kind: StatementKind::Print { value, newline },
             span,
         });
     }

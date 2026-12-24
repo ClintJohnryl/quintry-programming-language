@@ -59,6 +59,7 @@ pub fn monomorphize(hir: &HirProgram, limits: MonoLimits) -> MonoOutput {
         input: hir,
         output_defs: Vec::new(),
         instances: HashMap::new(),
+        generic_instances: 0,
         variant_instances: HashMap::new(),
         queue: VecDeque::new(),
         processed: HashSet::new(),
@@ -89,6 +90,9 @@ struct Monomorphizer<'a> {
     input: &'a HirProgram,
     output_defs: Vec<DefInfo>,
     instances: HashMap<InstanceKey, DefId>,
+    /// Instances with at least one type argument. Non-generic functions are
+    /// bounded by the source program, so only generic expansion is limited.
+    generic_instances: usize,
     variant_instances: HashMap<InstanceKey, DefId>,
     queue: VecDeque<WorkItem>,
     processed: HashSet<InstanceKey>,
@@ -182,7 +186,7 @@ impl Monomorphizer<'_> {
             args.truncate(arity);
             return self.ensure(def, args);
         }
-        if self.instances.len() >= self.limits.max_instances
+        if self.generic_instances >= self.limits.max_instances
             || self.current_depth >= self.limits.max_depth
         {
             self.report_limit();
@@ -275,6 +279,9 @@ impl Monomorphizer<'_> {
             module: data.module,
             generic_params: Vec::new(),
         });
+        if !key.args.is_empty() {
+            self.generic_instances += 1;
+        }
         self.instances.insert(key.clone(), id);
         id
     }
@@ -423,12 +430,14 @@ impl Monomorphizer<'_> {
         let ret = self.rewrite_type(&decl.ret, subst);
         let requires = decl
             .requires
-            .as_ref()
-            .map(|expr| self.rewrite_expr(expr, subst));
+            .iter()
+            .map(|expr| self.rewrite_expr(expr, subst))
+            .collect();
         let ensures = decl
             .ensures
-            .as_ref()
-            .map(|expr| self.rewrite_expr(expr, subst));
+            .iter()
+            .map(|expr| self.rewrite_expr(expr, subst))
+            .collect();
         let body = self.rewrite_block(&decl.body, subst);
         let locals = decl
             .locals
@@ -467,6 +476,11 @@ impl Monomorphizer<'_> {
                     span: stmt.span,
                 }),
                 HirStmt::Expr(expr) => HirStmt::Expr(self.rewrite_expr(expr, subst)),
+                HirStmt::Print(stmt) => HirStmt::Print(crate::hir::HirPrint {
+                    value: self.rewrite_expr(&stmt.value, subst),
+                    newline: stmt.newline,
+                    span: stmt.span,
+                }),
                 HirStmt::Assign(stmt) => HirStmt::Assign(crate::hir::HirAssign {
                     place: crate::hir::HirPlace {
                         local: stmt.place.local,
@@ -514,6 +528,10 @@ impl Monomorphizer<'_> {
             HirExprKind::Int(value) => HirExprKind::Int(*value),
             HirExprKind::Bool(value) => HirExprKind::Bool(*value),
             HirExprKind::Str(value) => HirExprKind::Str(value.clone()),
+            HirExprKind::Input => HirExprKind::Input,
+            HirExprKind::ToText(inner) => {
+                HirExprKind::ToText(Box::new(self.rewrite_expr(inner, subst)))
+            }
             HirExprKind::Local(local) => HirExprKind::Local(*local),
             HirExprKind::Item { .. } => unreachable!("handled before the generic path"),
             HirExprKind::Tuple(elems) => HirExprKind::Tuple(
@@ -574,6 +592,21 @@ impl Monomorphizer<'_> {
             },
             HirExprKind::While { cond, body } => HirExprKind::While {
                 cond: Box::new(self.rewrite_expr(cond, subst)),
+                body: self.rewrite_block(body, subst),
+            },
+            HirExprKind::For {
+                local,
+                name,
+                start,
+                end,
+                inclusive,
+                body,
+            } => HirExprKind::For {
+                local: *local,
+                name: name.clone(),
+                start: Box::new(self.rewrite_expr(start, subst)),
+                end: Box::new(self.rewrite_expr(end, subst)),
+                inclusive: *inclusive,
                 body: self.rewrite_block(body, subst),
             },
             HirExprKind::Return(value) => HirExprKind::Return(
@@ -1040,6 +1073,25 @@ mod tests {
                 .iter()
                 .any(|diagnostic| diagnostic.diag.code == "E0706"),
             "expected an expansion-limit diagnostic, got {:?}",
+            output.diagnostics
+        );
+    }
+
+    #[test]
+    fn many_non_generic_functions_do_not_hit_the_limit() {
+        // The instance limit guards generic expansion, not program size.
+        let mut source = String::new();
+        for i in 0..600 {
+            source.push_str(&format!("fn f{i}(x: Int) -> Int {{ x + {i} }}\n"));
+        }
+        source.push_str("fn main() -> Int { f0(0) + f599(599) }");
+        let output = mono(&source);
+        assert!(
+            !output
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.diag.code == "E0706"),
+            "non-generic functions must not exhaust the generic limit: {:?}",
             output.diagnostics
         );
     }

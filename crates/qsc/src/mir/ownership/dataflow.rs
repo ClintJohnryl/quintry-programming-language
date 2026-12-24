@@ -120,7 +120,10 @@ fn transfer_block(function: &MirFn, paths: &PathTable, state: &State, block: Blo
 }
 
 fn transfer_statement(paths: &PathTable, state: &mut State, statement: &Statement) {
-    let StatementKind::Assign(place, rvalue) = &statement.kind;
+    let StatementKind::Assign(place, rvalue) = &statement.kind else {
+        // `print` only reads a `Copy` scalar: no move-path changes.
+        return;
+    };
     // Moves happen before the destination is reinitialized.
     for operand in operand_list(rvalue) {
         if let Operand::Move(source) = operand
@@ -149,7 +152,7 @@ fn transfer_terminator(paths: &PathTable, state: &mut State, terminator: &Termin
 
 fn operand_list(rvalue: &Rvalue) -> Vec<&Operand> {
     match rvalue {
-        Rvalue::Use(operand) | Rvalue::Unary(_, operand) => vec![operand],
+        Rvalue::Use(operand) | Rvalue::Unary(_, operand) | Rvalue::ToText(operand) => vec![operand],
         Rvalue::Binary(_, lhs, rhs) => vec![lhs, rhs],
         Rvalue::Aggregate(_, operands) => operands.iter().collect(),
         Rvalue::Call { callee, args } => {
@@ -157,7 +160,7 @@ fn operand_list(rvalue: &Rvalue) -> Vec<&Operand> {
             operands.extend(args.iter());
             operands
         }
-        Rvalue::Discriminant(_) | Rvalue::Ref { .. } => Vec::new(),
+        Rvalue::Discriminant(_) | Rvalue::Ref { .. } | Rvalue::Input => Vec::new(),
     }
 }
 
@@ -204,9 +207,13 @@ fn collect_move_sites(function: &MirFn) -> Vec<MoveSite> {
     };
     for block in &function.blocks {
         for statement in &block.statements {
-            let StatementKind::Assign(_, rvalue) = &statement.kind;
-            for operand in operand_list(rvalue) {
-                record(operand, statement.span);
+            match &statement.kind {
+                StatementKind::Assign(_, rvalue) => {
+                    for operand in operand_list(rvalue) {
+                        record(operand, statement.span);
+                    }
+                }
+                StatementKind::Print { value, .. } => record(value, statement.span),
             }
         }
         match &block.terminator.kind {
@@ -284,7 +291,10 @@ fn check_statement(
     move_sites: &[MoveSite],
     errors: &mut Vec<OwnershipError>,
 ) {
-    let StatementKind::Assign(place, rvalue) = &statement.kind;
+    let StatementKind::Assign(place, rvalue) = &statement.kind else {
+        // `print` has no destination and moves nothing.
+        return;
+    };
     let span = statement.span;
 
     // Reinitializing a field of a partially moved aggregate is fine, but

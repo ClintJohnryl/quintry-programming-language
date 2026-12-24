@@ -30,3 +30,4 @@
 0 Fn "divide" module=0 @1:1-6:2
 
 == diagnostics ==
+W0302 warning: contract obligation could not be proven at main.q:3:13-3:36

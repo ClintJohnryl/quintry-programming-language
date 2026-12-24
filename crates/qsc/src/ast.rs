@@ -100,8 +100,10 @@ pub struct FnDecl {
     pub generics: Vec<Ident>,
     pub params: Vec<Param>,
     pub ret: Option<TypeExpr>,
-    pub requires: Option<Expr>,
-    pub ensures: Option<Expr>,
+    /// Preconditions, in source order: all are assumed at entry.
+    pub requires: Vec<Expr>,
+    /// Postconditions, in source order: each is a separate obligation.
+    pub ensures: Vec<Expr>,
     pub body: Block,
     pub span: Span,
 }
@@ -318,7 +320,17 @@ pub struct Block {
 pub enum Stmt {
     Let(LetStmt),
     Assign(AssignStmt),
+    /// `print(value);` / `println(value);` - builtin output statements.
+    Print(PrintStmt),
     Expr(Expr),
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct PrintStmt {
+    /// `println` when true, `print` otherwise.
+    pub newline: bool,
+    pub value: Expr,
+    pub span: Span,
 }
 
 /// `place = value;` - the target is validated as a place during semantic
@@ -357,6 +369,10 @@ pub enum ExprKind {
     Str {
         value: String,
     },
+    /// `input()`: one line from standard input, as `Text`.
+    Input,
+    /// `to_string(value)` and interpolation holes: render as `Text`.
+    ToText(Box<Expr>),
     Bool {
         value: bool,
     },
@@ -378,6 +394,16 @@ pub enum ExprKind {
     },
     While {
         cond: Box<Expr>,
+        body: Block,
+    },
+    /// `for binding in start..end { body }` (or `..=` inclusive).
+    ///
+    /// Ranges are not first-class values: they exist only in this header.
+    For {
+        binding: Ident,
+        start: Box<Expr>,
+        end: Box<Expr>,
+        inclusive: bool,
         body: Block,
     },
     Return(Option<Box<Expr>>),
@@ -619,12 +645,12 @@ fn write_fn(decl: &FnDecl, p: &mut Printer, depth: usize) {
         write_type(ret, p, depth + 2);
         p.close();
     }
-    if let Some(requires) = &decl.requires {
+    for requires in &decl.requires {
         p.open(depth + 1, "requires", None);
         write_expr(requires, p, depth + 2);
         p.close();
     }
-    if let Some(ensures) = &decl.ensures {
+    for ensures in &decl.ensures {
         p.open(depth + 1, "ensures", None);
         write_expr(ensures, p, depth + 2);
         p.close();
@@ -933,6 +959,15 @@ fn write_block(block: &Block, p: &mut Printer, depth: usize) {
                 p.close();
                 p.close();
             }
+            Stmt::Print(stmt) => {
+                p.open(
+                    depth + 1,
+                    if stmt.newline { "println" } else { "print" },
+                    Some(stmt.span),
+                );
+                write_expr(&stmt.value, p, depth + 2);
+                p.close();
+            }
             Stmt::Expr(expr) => {
                 p.open(depth + 1, "expr-stmt", None);
                 write_expr(expr, p, depth + 2);
@@ -998,6 +1033,15 @@ fn write_expr(expr: &Expr, p: &mut Printer, depth: usize) {
             p.field_str("value", value);
             p.close();
         }
+        ExprKind::Input => {
+            p.open(depth, "input", Some(expr.span));
+            p.close();
+        }
+        ExprKind::ToText(inner) => {
+            p.open(depth, "to-text", Some(expr.span));
+            write_expr(inner, p, depth + 1);
+            p.close();
+        }
         ExprKind::Bool { value } => {
             p.open(depth, "bool", Some(expr.span));
             p.field_raw("value", value);
@@ -1061,6 +1105,25 @@ fn write_expr(expr: &Expr, p: &mut Printer, depth: usize) {
             p.open(depth, "while", Some(expr.span));
             p.open(depth + 1, "condition", None);
             write_expr(cond, p, depth + 2);
+            p.close();
+            write_block(body, p, depth + 1);
+            p.close();
+        }
+        ExprKind::For {
+            binding,
+            start,
+            end,
+            inclusive,
+            body,
+        } => {
+            p.open(depth, "for", Some(expr.span));
+            p.field_str("binding", &binding.name);
+            p.field_raw("inclusive", inclusive);
+            p.open(depth + 1, "start", None);
+            write_expr(start, p, depth + 2);
+            p.close();
+            p.open(depth + 1, "end", None);
+            write_expr(end, p, depth + 2);
             p.close();
             write_block(body, p, depth + 1);
             p.close();

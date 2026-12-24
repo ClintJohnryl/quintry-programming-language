@@ -1,6 +1,11 @@
 /target/
+/dist/
 *.o
 *.obj
 *.exe
 *.pdb
 /quintry-cache/
+
+# Python artifacts
+__pycache__/
+*.py[cod]

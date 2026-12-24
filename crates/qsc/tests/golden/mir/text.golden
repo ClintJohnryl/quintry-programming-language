@@ -1,0 +1,29 @@
+== mir ==
+fn 0 greet(_1: Text) -> Text {
+    let _0: Text;
+    let _1: Text; // name
+    let _2: Text;
+
+    block 0 {
+        _2 = const "hello, ";
+        _0 = move _2 + copy _1;
+        return move _0;
+    }
+}
+
+fn 1 main() -> Bool {
+    let _0: Bool;
+    let _1: Text; // greeting
+    let _2: Text;
+    let _3: Text;
+
+    block 0 {
+        _2 = const "world";
+        _1 = call const fn 0(move _2);
+        print copy _1
+        _3 = const "hello, world";
+        _0 = copy _1 == move _3;
+        return move _0;
+    }
+}
+== diagnostics ==

@@ -315,8 +315,23 @@ impl Validator<'_> {
     }
 
     fn check_statement(&mut self, function: &MirFn, statement: &Statement) {
-        let StatementKind::Assign(place, rvalue) = &statement.kind;
         let span = statement.span;
+        if let StatementKind::Print { value, .. } = &statement.kind {
+            match self.operand_type(function, value) {
+                Some(MirType::Int | MirType::Bool | MirType::Text | MirType::Error) | None => {}
+                Some(other) => {
+                    let text = self.program.type_text(&other);
+                    self.error(
+                        Some(span),
+                        format!("`print` expects `Int` or `Bool`, found `{text}`"),
+                    );
+                }
+            }
+            return;
+        }
+        let StatementKind::Assign(place, rvalue) = &statement.kind else {
+            unreachable!("print statements return above")
+        };
         let dest_ty = self.place_type(function, place);
         match rvalue {
             Rvalue::Use(operand) => {
@@ -327,6 +342,15 @@ impl Validator<'_> {
                 let left = self.operand_type(function, lhs);
                 let right = self.operand_type(function, rhs);
                 let result = match op {
+                    // `Text + Text` concatenates.
+                    BinOp::Add
+                        if matches!(left, Some(MirType::Text))
+                            || matches!(right, Some(MirType::Text)) =>
+                    {
+                        self.expect_type(span, Some(MirType::Text), left, "left operand");
+                        self.expect_type(span, Some(MirType::Text), right, "right operand");
+                        MirType::Text
+                    }
                     BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
                         self.expect_type(span, Some(MirType::Int), left, "left operand");
                         self.expect_type(span, Some(MirType::Int), right, "right operand");
@@ -503,6 +527,22 @@ impl Validator<'_> {
                     };
                     self.expect_type(span, dest_ty, Some(expected), "reference creation");
                 }
+            }
+            Rvalue::Input => {
+                self.expect_type(span, Some(MirType::Text), dest_ty, "input");
+            }
+            Rvalue::ToText(operand) => {
+                match self.operand_type(function, operand) {
+                    Some(MirType::Int | MirType::Bool | MirType::Text | MirType::Error) | None => {}
+                    Some(other) => {
+                        let text = self.program.type_text(&other);
+                        self.error(
+                            Some(span),
+                            format!("`to_string` expects `Int`, `Bool` or `Text`, found `{text}`"),
+                        );
+                    }
+                }
+                self.expect_type(span, Some(MirType::Text), dest_ty, "to_string");
             }
             Rvalue::Discriminant(place) => {
                 let place_ty = self.place_type(function, place);
@@ -684,6 +724,12 @@ mod tests {
     }
 
     #[test]
+    fn text_program_passes() {
+        let program = compile_to_mir("fn main() -> Text { let a = \"x\"; print(a); a + \"y\" }");
+        assert!(validate(&program).is_ok());
+    }
+
+    #[test]
     fn invalid_block_target_is_rejected() {
         let mut program = compile_to_mir("fn main(c: Bool) -> Int { if c { 1 } else { 2 } }");
         let terminator = first_branch(&mut program);
@@ -703,7 +749,9 @@ mod tests {
     fn invalid_local_reference_is_rejected() {
         let mut program = compile_to_mir("fn main() -> Int { 1 }");
         let statement = &mut program.functions[0].blocks[0].statements[0];
-        let StatementKind::Assign(place, _) = &mut statement.kind;
+        let StatementKind::Assign(place, _) = &mut statement.kind else {
+            panic!("expected an assignment");
+        };
         place.local = crate::mir::LocalId(999);
         let errors = validate(&program).unwrap_err();
         assert!(errors.iter().any(|e| e.message.contains("unknown local")));

@@ -141,6 +141,25 @@ mod tests {
     }
 
     #[test]
+    fn text_moves_are_enforced() {
+        let errors = crate::test_support::ownership_errors(
+            "fn consume(t: Text) {} fn main() { let a = \"x\"; consume(a); consume(a); }",
+        );
+        assert!(
+            errors.iter().any(|error| error.code == "E0901"),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn text_borrows_do_not_move() {
+        let errors = crate::test_support::ownership_errors(
+            "fn take(t: &Text) {} fn main() { let a = \"x\"; take(&a); take(&a); }",
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    #[test]
     fn structs_are_copy_when_all_fields_are() {
         let prog = program(vec![
             structure("Copyable", vec![MirType::Int, MirType::Bool]),

@@ -1,7 +1,7 @@
 # QPT - Quintry Proof Theory
 
-**Status:** M11 - the trusted kernel, the surface proof syntax and QRE
-explanations are implemented.
+**Status:** M11 + R4 - the trusted kernel, the surface proof syntax, QRE
+explanations and contract obligations are implemented.
 
 ## 1. Purpose and principle
 
@@ -199,8 +199,8 @@ classification.
   elaborator translates them and the kernel decides the status. Missing proofs
   are `UNPROVEN` (`W0301`), kernel rejections are `INVALID` (`E1006`), and
   accepted proofs are `VERIFIED`.
-- Contracts (`requires`/`ensures`) are type-checked but not verified; they are
-  `UNPROVEN` obligations and are not yet connected to QPT.
+- Contracts (`requires`/`ensures`) are type-checked and verified
+  propositionally (see §11.2); unsupported reasoning stays `UNPROVEN`.
 - The kernel does not depend on Cranelift or the interpreter, and native/MIR
   execution is never the authority on theorem validity.
 
@@ -239,6 +239,34 @@ The CLI surface is `quintry check [--explain] <file>` (the flag may appear
 before or after the file). Explanations are diagnostics on stderr; stdout,
 exit codes and normal checking are unchanged when `--explain` is absent.
 
+## 11.2 Contract obligations (R4)
+
+Function contracts (`requires`/`ensures`, GRAMMAR.md §15) are turned into QPT
+problems by an untrusted obligation generator (`sema/contracts.rs`):
+
+- each `requires` clause is abstracted into an assumption;
+- each `ensures` clause is abstracted into a goal, checked in the context of
+  all assumptions;
+- Boolean structure is preserved; every other predicate becomes an opaque
+  atom, with `pre:`/`post:` state tags whenever a referenced local may change;
+- a bounded deterministic prover searches for a kernel proof term, and
+  `qpt::verify` alone decides whether it is accepted;
+- a rejected candidate proof is **not** a counterexample: it never makes the
+  obligation `INVALID`;
+- if the goal is not verified, a proof of the negation is attempted; a
+  kernel-accepted refutation makes the obligation `INVALID`;
+- otherwise the obligation is `UNPROVEN`.
+
+The prover is not trusted: it can only submit terms built from kernel
+constructors, and a rejected term is never retried as if it had succeeded.
+QRE (`explain_contract`) explains the recorded obligation and cannot change
+its status.
+
+Limitations: the kernel's logic has no arithmetic, equality theory,
+quantifiers or induction, so contracts mentioning those stay `UNPROVEN`
+unless their Boolean structure alone suffices. Call-site precondition
+discharge is future work.
+
 ## 12. Known limitations
 
 - The kernel's logic has no equality, arithmetic, quantifiers or induction, so
@@ -248,6 +276,22 @@ exit codes and normal checking are unchanged when `--explain` is absent.
   repair proofs itself.
 - `exact` relies on the kernel for type comparison; other statements are
   goal-directed and reject shape mismatches during elaboration.
-- Contract verification is not implemented.
+- Contract verification is propositional: preconditions are assumed at the
+  callee (call-site discharge is not implemented) and the kernel cannot reason
+  about arithmetic, equality, quantifiers or induction.
 - Atom theories and a bridge from host expressions to QPT propositions are
   future work.
+
+### 11.3 Call-site preconditions (R4.2)
+
+Calls to contracted functions are checked too: each `requires` clause becomes
+an obligation at the call, with the callee's parameters substituted by the
+actual arguments. The caller's valid facts (preconditions, dominating branch
+and loop conditions) are the assumptions; facts are discarded whenever a local
+they mention may have changed. QPT again decides: an accepted proof is
+`VERIFIED`, an accepted refutation is `INVALID`, and everything else is
+`UNPROVEN`. A refuted precondition is `E1009`, an unproven one is `W0303`.
+
+Path sensitivity is limited to the structured control flow of the caller;
+constants and arithmetic are not evaluated, so many true preconditions remain
+`UNPROVEN` until the kernel gains a theory for them.

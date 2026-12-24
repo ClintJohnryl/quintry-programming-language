@@ -42,6 +42,7 @@ pub fn parse(src: &str, tokens: &[Token]) -> ParseOutput {
         pos: 0,
         diagnostics: Vec::new(),
         restrict_struct: false,
+        gensym: 0,
     };
     let program = parser.parse_program();
     ParseOutput {
@@ -59,6 +60,10 @@ struct Parser<'src> {
     /// Used in `if`/`while`/`match` conditions and before `{`-delimited
     /// continuations (contracts, theorem propositions).
     restrict_struct: bool,
+    /// Counter for hygienic names introduced by desugaring. Generated names
+    /// contain `#`, which the lexer can never produce, so they cannot collide
+    /// with a user binding.
+    gensym: u32,
 }
 
 impl<'src> Parser<'src> {
@@ -260,16 +265,18 @@ impl<'src> Parser<'src> {
         } else {
             None
         };
-        let requires = if self.eat(Requires).is_some() {
-            Some(self.parse_expr_no_struct())
-        } else {
-            None
-        };
-        let ensures = if self.eat(Ensures).is_some() {
-            Some(self.parse_expr_no_struct())
-        } else {
-            None
-        };
+        // Any number of `requires`/`ensures` clauses, in any order.
+        let mut requires = Vec::new();
+        let mut ensures = Vec::new();
+        loop {
+            if self.eat(Requires).is_some() {
+                requires.push(self.parse_expr_no_struct());
+            } else if self.eat(Ensures).is_some() {
+                ensures.push(self.parse_expr_no_struct());
+            } else {
+                break;
+            }
+        }
         let body = self.parse_block();
         let span = start.join(body.span);
         FnDecl {
@@ -913,9 +920,13 @@ impl<'src> Parser<'src> {
             let before = self.pos;
             if self.at(Let) {
                 statements.push(Stmt::Let(self.parse_let()));
+            } else if self.at_print() {
+                statements.push(Stmt::Print(self.parse_print()));
             } else {
                 let expr = self.parse_expr();
-                if self.eat(Eq).is_some() {
+                if let Some(op) = compound_op(self.peek()) {
+                    statements.push(self.desugar_compound_assign(expr, op));
+                } else if self.eat(Eq).is_some() {
                     // `place = value;` - the target is validated later.
                     let value = self.parse_expr();
                     self.expect(Semi);
@@ -945,6 +956,34 @@ impl<'src> Parser<'src> {
             span: start.join(self.prev_span()),
             statements,
             tail,
+        }
+    }
+
+    fn peek_at(&self, offset: usize) -> TokenKind {
+        self.tokens
+            .get(self.pos + offset)
+            .map_or(Eof, |token| token.kind)
+    }
+
+    /// `print(...)` / `println(...)` at statement start are builtin output
+    /// statements. Without `(` they are ordinary identifiers.
+    fn at_print(&self) -> bool {
+        self.peek() == TokenKind::Ident
+            && self.peek_at(1) == LParen
+            && matches!(self.text(self.tokens[self.pos]), "print" | "println")
+    }
+
+    fn parse_print(&mut self) -> PrintStmt {
+        let name = self.bump();
+        let newline = self.text(name) == "println";
+        self.expect(LParen);
+        let value = self.parse_expr();
+        self.expect(RParen);
+        self.expect(Semi);
+        PrintStmt {
+            newline,
+            value,
+            span: name.span.join(self.prev_span()),
         }
     }
 
@@ -983,6 +1022,8 @@ impl<'src> Parser<'src> {
             If => self.parse_if(),
             Match => self.parse_match(),
             While => self.parse_while(),
+            For => self.parse_for(),
+            Loop => self.parse_loop(),
             Return => self.parse_return(),
             Break => {
                 let token = self.bump();
@@ -1168,10 +1209,7 @@ impl<'src> Parser<'src> {
             Str => {
                 let token = self.bump();
                 let value = unescape(self.text(token));
-                Expr {
-                    kind: ExprKind::Str { value },
-                    span: token.span,
-                }
+                self.interpolate(value, token.span)
             }
             True | False => {
                 let token = self.bump();
@@ -1182,7 +1220,34 @@ impl<'src> Parser<'src> {
                     span: token.span,
                 }
             }
-            TokenKind::Ident => self.parse_path_or_struct(),
+            TokenKind::Ident => {
+                // `to_string(expr)` is a builtin conversion (reserved in call
+                // position).
+                if self.text(self.tokens[self.pos]) == "to_string" && self.peek_at(1) == LParen {
+                    let start = self.bump().span;
+                    self.bump(); // `(`
+                    let inner = self.parse_expr();
+                    self.expect(RParen);
+                    let span = start.join(self.prev_span());
+                    Expr {
+                        kind: ExprKind::ToText(Box::new(inner)),
+                        span,
+                    }
+                } else if self.text(self.tokens[self.pos]) == "input"
+                    && self.peek_at(1) == LParen
+                    && self.peek_at(2) == RParen
+                {
+                    let start = self.bump().span;
+                    self.bump(); // `(`
+                    let end = self.bump().span; // `)`
+                    Expr {
+                        kind: ExprKind::Input,
+                        span: start.join(end),
+                    }
+                } else {
+                    self.parse_path_or_struct()
+                }
+            }
             LParen => self.parse_paren_expr(),
             LBrace => {
                 let block = self.parse_block();
@@ -1204,6 +1269,109 @@ impl<'src> Parser<'src> {
                 }
             }
         }
+    }
+
+    /// Desugars string interpolation: `"a {x} b"` becomes
+    /// `"a " + to_string(x) + " b"`. `{{` and `}}` are literal braces. A hole
+    /// is a single identifier or a dotted field path; anything else in a hole
+    /// is an error (`E0207`) rather than a guess.
+    fn interpolate(&mut self, value: String, span: Span) -> Expr {
+        let chars: Vec<char> = value.chars().collect();
+        let mut parts: Vec<Expr> = Vec::new();
+        let mut literal = String::new();
+        let mut index = 0;
+        let mut interpolated = false;
+        while index < chars.len() {
+            match chars[index] {
+                '{' if chars.get(index + 1) == Some(&'{') => {
+                    interpolated = true;
+                    literal.push('{');
+                    index += 2;
+                }
+                '}' if chars.get(index + 1) == Some(&'}') => {
+                    interpolated = true;
+                    literal.push('}');
+                    index += 2;
+                }
+                '{' => {
+                    let start = index + 1;
+                    let mut end = start;
+                    while end < chars.len() && chars[end] != '}' {
+                        end += 1;
+                    }
+                    if end >= chars.len() {
+                        self.error(
+                            "E0207",
+                            span,
+                            "unterminated interpolation hole: expected `}`",
+                        );
+                        break;
+                    }
+                    let hole: String = chars[start..end].iter().collect();
+                    match hole_expr(&hole, span) {
+                        Some(inner) => {
+                            interpolated = true;
+                            if !literal.is_empty() {
+                                parts.push(Expr {
+                                    kind: ExprKind::Str {
+                                        value: std::mem::take(&mut literal),
+                                    },
+                                    span,
+                                });
+                            }
+                            parts.push(Expr {
+                                kind: ExprKind::ToText(Box::new(inner)),
+                                span,
+                            });
+                        }
+                        None => {
+                            self.error(
+                                "E0207",
+                                span,
+                                format!(
+                                    "invalid interpolation `{{{hole}}}`: use a name like `{{value}}` or `{{value.field}}`"
+                                ),
+                            );
+                        }
+                    }
+                    index = end + 1;
+                }
+                other => {
+                    literal.push(other);
+                    index += 1;
+                }
+            }
+        }
+        if !interpolated {
+            return Expr {
+                kind: ExprKind::Str { value },
+                span,
+            };
+        }
+        if !literal.is_empty() {
+            parts.push(Expr {
+                kind: ExprKind::Str { value: literal },
+                span,
+            });
+        }
+        let mut iter = parts.into_iter();
+        let first = iter.next().unwrap_or(Expr {
+            kind: ExprKind::Str {
+                value: String::new(),
+            },
+            span,
+        });
+        iter.fold(first, |lhs, rhs| {
+            let span = lhs.span.join(rhs.span);
+            Expr {
+                kind: ExprKind::Binary {
+                    op: BinaryOp::Add,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                },
+                span,
+            }
+        })
     }
 
     fn parse_path_or_struct(&mut self) -> Expr {
@@ -1301,24 +1469,12 @@ impl<'src> Parser<'src> {
 
     fn parse_if(&mut self) -> Expr {
         let start = self.bump().span;
+        if self.eat(Let).is_some() {
+            return self.parse_if_let(start);
+        }
         let cond = self.parse_expr_no_struct();
         let then_block = self.parse_block();
-        let else_branch = if self.eat(Else).is_some() {
-            if self.at(If) {
-                Some(Box::new(self.parse_if()))
-            } else if self.at(LBrace) {
-                let block = self.parse_block();
-                Some(Box::new(Expr {
-                    span: block.span,
-                    kind: ExprKind::Block(block),
-                }))
-            } else {
-                self.error_expected("`if` or `{`");
-                None
-            }
-        } else {
-            None
-        };
+        let else_branch = self.parse_else_branch();
         let end = else_branch
             .as_ref()
             .map_or(then_block.span, |branch| branch.span);
@@ -1327,6 +1483,66 @@ impl<'src> Parser<'src> {
                 cond: Box::new(cond),
                 then_block,
                 else_branch,
+            },
+            span: start.join(end),
+        }
+    }
+
+    fn parse_else_branch(&mut self) -> Option<Box<Expr>> {
+        self.eat(Else)?;
+        if self.at(If) {
+            Some(Box::new(self.parse_if()))
+        } else if self.at(LBrace) {
+            let block = self.parse_block();
+            Some(Box::new(Expr {
+                span: block.span,
+                kind: ExprKind::Block(block),
+            }))
+        } else {
+            self.error_expected("`if` or `{`");
+            None
+        }
+    }
+
+    /// `if let PAT = expr { .. } [else ..]` desugars to a two-arm `match`
+    /// (the wildcard arm is the `else`, or `()`).
+    fn parse_if_let(&mut self, start: Span) -> Expr {
+        let pattern = self.parse_pattern();
+        self.expect(Eq);
+        let scrutinee = self.parse_expr_no_struct();
+        let then_block = self.parse_block();
+        let then_span = then_block.span;
+        let else_branch = self.parse_else_branch();
+        let end = else_branch.as_ref().map_or(then_span, |branch| branch.span);
+
+        let then_arm = MatchArm {
+            span: pattern.span.join(then_span),
+            pattern,
+            body: Expr {
+                span: then_span,
+                kind: ExprKind::Block(then_block),
+            },
+        };
+        let wildcard = Pattern {
+            span: start,
+            kind: PatternKind::Wildcard,
+        };
+        let else_body = else_branch.map_or_else(
+            || Expr {
+                span: start,
+                kind: ExprKind::Tuple(Vec::new()),
+            },
+            |branch| *branch,
+        );
+        let else_arm = MatchArm {
+            span: wildcard.span.join(else_body.span),
+            pattern: wildcard,
+            body: else_body,
+        };
+        Expr {
+            kind: ExprKind::Match {
+                scrutinee: Box::new(scrutinee),
+                arms: vec![then_arm, else_arm],
             },
             span: start.join(end),
         }
@@ -1378,6 +1594,9 @@ impl<'src> Parser<'src> {
 
     fn parse_while(&mut self) -> Expr {
         let start = self.bump().span;
+        if self.eat(Let).is_some() {
+            return self.parse_while_let(start);
+        }
         let cond = self.parse_expr_no_struct();
         let body = self.parse_block();
         let span = start.join(body.span);
@@ -1388,6 +1607,172 @@ impl<'src> Parser<'src> {
             },
             span,
         }
+    }
+
+    /// `while let PAT = expr { body }` desugars to
+    /// `while true { match expr { PAT => body, _ => break } }`.
+    fn parse_while_let(&mut self, start: Span) -> Expr {
+        let pattern = self.parse_pattern();
+        self.expect(Eq);
+        let scrutinee = self.parse_expr_no_struct();
+        let body = self.parse_block();
+        let body_span = body.span;
+        let span = start.join(body_span);
+
+        let wildcard = Pattern {
+            span: start,
+            kind: PatternKind::Wildcard,
+        };
+        let arms = vec![
+            MatchArm {
+                span: pattern.span.join(body_span),
+                pattern,
+                body: Expr {
+                    span: body_span,
+                    kind: ExprKind::Block(body),
+                },
+            },
+            MatchArm {
+                span: start,
+                pattern: wildcard,
+                body: Expr {
+                    span: start,
+                    kind: ExprKind::Break,
+                },
+            },
+        ];
+        let match_expr = Expr {
+            span,
+            kind: ExprKind::Match {
+                scrutinee: Box::new(scrutinee),
+                arms,
+            },
+        };
+        let cond = Expr {
+            span: start,
+            kind: ExprKind::Bool { value: true },
+        };
+        Expr {
+            kind: ExprKind::While {
+                cond: Box::new(cond),
+                body: Block {
+                    statements: Vec::new(),
+                    tail: Some(Box::new(match_expr)),
+                    span,
+                },
+            },
+            span,
+        }
+    }
+
+    fn parse_for(&mut self) -> Expr {
+        let start = self.bump().span;
+        let binding = self.expect_ident();
+        self.expect(In);
+        let range_start = self.parse_expr();
+        let inclusive = if self.eat(DotDotEq).is_some() {
+            true
+        } else {
+            self.expect(DotDot);
+            false
+        };
+        // The range end is followed by the body block: no struct literal.
+        let range_end = self.parse_expr_no_struct();
+        let body = self.parse_block();
+        let span = start.join(body.span);
+        Expr {
+            kind: ExprKind::For {
+                binding,
+                start: Box::new(range_start),
+                end: Box::new(range_end),
+                inclusive,
+                body,
+            },
+            span,
+        }
+    }
+
+    /// `loop { .. }` desugars to `while true { .. }`; `break`/`continue`
+    /// semantics are identical.
+    fn parse_loop(&mut self) -> Expr {
+        let start = self.bump().span;
+        let body = self.parse_block();
+        let span = start.join(body.span);
+        let cond = Expr {
+            span: start,
+            kind: ExprKind::Bool { value: true },
+        };
+        Expr {
+            kind: ExprKind::While {
+                cond: Box::new(cond),
+                body,
+            },
+            span,
+        }
+    }
+
+    fn fresh_name(&mut self) -> String {
+        let name = format!("#desugar{}", self.gensym);
+        self.gensym += 1;
+        name
+    }
+
+    /// `place op= value;` desugars to
+    /// `{ let #tmp = value; place = place op #tmp; }`.
+    ///
+    /// The hygienic temporary (the lexer cannot produce `#`) makes the
+    /// right-hand side evaluate exactly once, before the target is read.
+    fn desugar_compound_assign(&mut self, target: Expr, op: BinaryOp) -> Stmt {
+        let op_token = self.bump();
+        let value = self.parse_expr();
+        self.expect(Semi);
+        let span = target.span.join(self.prev_span());
+        let value_span = value.span;
+
+        let tmp_name = self.fresh_name();
+        let tmp_ident = Ident {
+            name: tmp_name,
+            span: op_token.span,
+        };
+        let tmp_expr = Expr {
+            kind: ExprKind::Path(Path {
+                segments: vec![tmp_ident.clone()],
+                generic_args: Vec::new(),
+                span: op_token.span,
+            }),
+            span: op_token.span,
+        };
+        let read_target = target.clone();
+        let binary_span = read_target.span.join(value_span);
+        let binary = Expr {
+            kind: ExprKind::Binary {
+                op,
+                lhs: Box::new(read_target),
+                rhs: Box::new(tmp_expr),
+            },
+            span: binary_span,
+        };
+        let assign = AssignStmt {
+            target,
+            value: binary,
+            span,
+        };
+        let let_stmt = LetStmt {
+            mutable: false,
+            name: tmp_ident,
+            ty: None,
+            init: value,
+            span: value_span,
+        };
+        let block = Block {
+            statements: vec![Stmt::Let(let_stmt), Stmt::Assign(assign)],
+            tail: None,
+            span,
+        };
+        Stmt::Expr(Expr {
+            kind: ExprKind::Block(block),
+            span,
+        })
     }
 
     fn parse_return(&mut self) -> Expr {
@@ -1418,6 +1803,8 @@ impl<'src> Parser<'src> {
                 | If
                 | Match
                 | While
+                | For
+                | Loop
                 | Return
                 | Break
                 | Continue
@@ -1546,6 +1933,52 @@ fn is_item_start(kind: TokenKind) -> bool {
     )
 }
 
+/// Parses an interpolation hole (`name` or `name.field.field`) into an
+/// expression. Returns `None` for anything else.
+fn hole_expr(hole: &str, span: Span) -> Option<Expr> {
+    let mut segments = hole.split('.');
+    let first = segments.next()?;
+    if !is_hole_ident(first) {
+        return None;
+    }
+    let mut expr = Expr {
+        kind: ExprKind::Path(Path {
+            segments: vec![Ident {
+                name: first.to_string(),
+                span,
+            }],
+            generic_args: Vec::new(),
+            span,
+        }),
+        span,
+    };
+    for segment in segments {
+        if !is_hole_ident(segment) {
+            return None;
+        }
+        expr = Expr {
+            kind: ExprKind::Field {
+                base: Box::new(expr),
+                field: Ident {
+                    name: segment.to_string(),
+                    span,
+                },
+            },
+            span,
+        };
+    }
+    Some(expr)
+}
+
+fn is_hole_ident(text: &str) -> bool {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) if first == '_' || unicode_ident::is_xid_start(first) => {}
+        _ => return false,
+    }
+    chars.all(unicode_ident::is_xid_continue)
+}
+
 /// Pratt binding powers `(left, right)`; left-associative operators use
 /// `(n, n + 1)`. Precedence follows docs/GRAMMAR.md §4.
 fn binary_op(kind: TokenKind) -> Option<(BinaryOp, u8, u8)> {
@@ -1563,6 +1996,18 @@ fn binary_op(kind: TokenKind) -> Option<(BinaryOp, u8, u8)> {
         Star => (BinaryOp::Mul, 5, 6),
         Slash => (BinaryOp::Div, 5, 6),
         Percent => (BinaryOp::Rem, 5, 6),
+        _ => return None,
+    })
+}
+
+/// The arithmetic operator behind a compound-assignment token.
+fn compound_op(kind: TokenKind) -> Option<BinaryOp> {
+    Some(match kind {
+        PlusEq => BinaryOp::Add,
+        MinusEq => BinaryOp::Sub,
+        StarEq => BinaryOp::Mul,
+        SlashEq => BinaryOp::Div,
+        PercentEq => BinaryOp::Rem,
         _ => return None,
     })
 }
@@ -1614,6 +2059,9 @@ fn describe(kind: TokenKind) -> &'static str {
         Return => "`return`",
         Break => "`break`",
         Continue => "`continue`",
+        For => "`for`",
+        In => "`in`",
+        Loop => "`loop`",
         Struct => "`struct`",
         Enum => "`enum`",
         Type => "`type`",
@@ -1636,13 +2084,20 @@ fn describe(kind: TokenKind) -> &'static str {
         Colon => "`:`",
         ColonColon => "`::`",
         Dot => "`.`",
+        DotDot => "`..`",
+        DotDotEq => "`..=`",
         Arrow => "`->`",
         FatArrow => "`=>`",
         Plus => "`+`",
+        PlusEq => "`+=`",
         Minus => "`-`",
+        MinusEq => "`-=`",
         Star => "`*`",
+        StarEq => "`*=`",
         Slash => "`/`",
+        SlashEq => "`/=`",
         Percent => "`%`",
+        PercentEq => "`%=`",
         Eq => "`=`",
         EqEq => "`==`",
         NotEq => "`!=`",
@@ -1904,6 +2359,228 @@ mod tests {
             panic!("expected while");
         };
         assert_eq!(body.statements.len(), 1);
+    }
+
+    #[test]
+    fn truncated_sources_do_not_panic() {
+        // Robustness: every prefix of a representative program (at char
+        // boundaries) must lex and parse without panicking.
+        let source = "enum E { A(Int), B } fn f(x: Int) -> Int requires x > 0 ensures result > x { \
+            let mut y = x; for i in 0..3 { y += i; }; match E::A(y) { E::A(v) => v, _ => 0 } }";
+        let lexed = lex("");
+        let _ = parse("", &lexed.tokens);
+        for (index, ch) in source.char_indices() {
+            let end = index + ch.len_utf8();
+            let lexed = lex(&source[..end]);
+            let _ = parse(&source[..end], &lexed.tokens);
+        }
+        let lexed = lex(source);
+        let _ = parse(source, &lexed.tokens);
+    }
+
+    #[test]
+    fn interpolation_desugars_to_concatenation() {
+        let program = parse_ok("fn main() { let s = \"hi {name}!\"; }");
+        let f = only_fn(&program);
+        let Stmt::Let(statement) = &f.body.statements[0] else {
+            panic!("expected let");
+        };
+        assert!(
+            matches!(
+                statement.init.kind,
+                ExprKind::Binary {
+                    op: BinaryOp::Add,
+                    ..
+                }
+            ),
+            "{:?}",
+            statement.init.kind
+        );
+        // Literal braces escape; a plain string is untouched.
+        let program = parse_ok("fn main() { let s = \"{{}}\u{7d}\"; }");
+        let _ = program;
+        parse_err("fn main() { let s = \"hi {name\"; }");
+        parse_err("fn main() { let s = \"hi {1}\u{7d}\"; }");
+        parse_err("fn main() { let s = \"hi {}\u{7d}\"; }");
+    }
+
+    #[test]
+    fn to_string_builtin() {
+        let program = parse_ok("fn main() { let s = to_string(42); }");
+        let f = only_fn(&program);
+        let Stmt::Let(statement) = &f.body.statements[0] else {
+            panic!("expected let");
+        };
+        assert!(matches!(statement.init.kind, ExprKind::ToText(_)));
+    }
+
+    #[test]
+    fn input_expression() {
+        let program = parse_ok("fn main() { let x = input(); }");
+        let f = only_fn(&program);
+        let Stmt::Let(statement) = &f.body.statements[0] else {
+            panic!("expected let");
+        };
+        assert!(matches!(statement.init.kind, ExprKind::Input));
+        // Without parentheses `input` is an ordinary identifier.
+        let program = parse_ok("fn main() { input; }");
+        let f = only_fn(&program);
+        let Stmt::Expr(expr) = &f.body.statements[0] else {
+            panic!("expected expr");
+        };
+        assert!(matches!(expr.kind, ExprKind::Path(_)));
+    }
+
+    #[test]
+    fn print_statements() {
+        let program = parse_ok("fn main() { print(1); println(true); }");
+        let f = only_fn(&program);
+        assert!(matches!(&f.body.statements[0], Stmt::Print(p) if !p.newline));
+        assert!(matches!(&f.body.statements[1], Stmt::Print(p) if p.newline));
+
+        // Without parentheses they are ordinary identifiers.
+        let program = parse_ok("fn main() { print; }");
+        let f = only_fn(&program);
+        assert!(matches!(&f.body.statements[0], Stmt::Expr(_)));
+    }
+
+    #[test]
+    fn for_loop_over_ranges() {
+        let program = parse_ok("fn main() { for i in 0..n { i; } }");
+        let ExprKind::For {
+            binding,
+            start,
+            end,
+            inclusive,
+            body,
+        } = &tail_expr(&program).kind
+        else {
+            panic!("expected for");
+        };
+        assert_eq!(binding.name, "i");
+        assert!(!inclusive);
+        assert!(matches!(start.kind, ExprKind::Int { value: 0 }));
+        assert!(matches!(end.kind, ExprKind::Path(_)));
+        assert_eq!(body.statements.len(), 1);
+
+        let program = parse_ok("fn main() { for i in 1..=3 { } }");
+        let ExprKind::For {
+            inclusive, start, ..
+        } = &tail_expr(&program).kind
+        else {
+            panic!("expected for");
+        };
+        assert!(inclusive);
+        assert!(matches!(start.kind, ExprKind::Int { value: 1 }));
+    }
+
+    #[test]
+    fn for_requires_a_range() {
+        // Missing `..`.
+        parse_err("fn main() { for i in 0 { }; }");
+        // Missing `in`.
+        parse_err("fn main() { for i 0..1 { }; }");
+        // Missing body.
+        parse_err("fn main() { for i in 0..1 }");
+    }
+
+    #[test]
+    fn loop_desugars_to_while_true() {
+        let program = parse_ok("fn main() { loop { break; } }");
+        let ExprKind::While { cond, body } = &tail_expr(&program).kind else {
+            panic!("expected while");
+        };
+        assert!(matches!(cond.kind, ExprKind::Bool { value: true }));
+        assert_eq!(body.statements.len(), 1);
+    }
+
+    #[test]
+    fn if_let_desugars_to_match() {
+        let program = parse_ok("fn main() { if let Some(x) = opt { x; } else { 0; } }");
+        let ExprKind::Match { arms, .. } = &tail_expr(&program).kind else {
+            panic!("expected match");
+        };
+        assert_eq!(arms.len(), 2);
+        assert!(matches!(
+            arms[0].pattern.kind,
+            PatternKind::Path { args: Some(_), .. }
+        ));
+        assert!(matches!(arms[1].pattern.kind, PatternKind::Wildcard));
+
+        // Without `else` the wildcard arm is the unit value.
+        let program = parse_ok("fn main() { if let Some(x) = opt { x; } }");
+        let ExprKind::Match { arms, .. } = &tail_expr(&program).kind else {
+            panic!("expected match");
+        };
+        assert!(matches!(arms[1].body.kind, ExprKind::Tuple(ref elems) if elems.is_empty()));
+    }
+
+    #[test]
+    fn while_let_desugars_to_loop_match() {
+        let program = parse_ok("fn main() { while let Some(x) = opt { x; } }");
+        let ExprKind::While { body, .. } = &tail_expr(&program).kind else {
+            panic!("expected while");
+        };
+        let tail = body.tail.as_deref().expect("match tail");
+        let ExprKind::Match { arms, .. } = &tail.kind else {
+            panic!("expected match");
+        };
+        assert_eq!(arms.len(), 2);
+        assert!(matches!(arms[1].body.kind, ExprKind::Break));
+    }
+
+    #[test]
+    fn compound_assignment_desugars_to_block() {
+        let program = parse_ok("fn main() { let mut x = 1; x += 2; }");
+        let f = only_fn(&program);
+        let Stmt::Expr(expr) = &f.body.statements[1] else {
+            panic!("expected expression statement");
+        };
+        let ExprKind::Block(block) = &expr.kind else {
+            panic!("expected desugared block");
+        };
+        // `{ let #tmp = 2; x = x + #tmp; }`
+        assert_eq!(block.statements.len(), 2);
+        let Stmt::Let(tmp) = &block.statements[0] else {
+            panic!("expected temporary binding");
+        };
+        assert!(tmp.name.name.starts_with('#'));
+        let Stmt::Assign(assign) = &block.statements[1] else {
+            panic!("expected assignment");
+        };
+        assert!(matches!(
+            assign.value.kind,
+            ExprKind::Binary {
+                op: BinaryOp::Add,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn every_compound_operator_is_recognized() {
+        for (source, expected) in [
+            ("+= 1", BinaryOp::Add),
+            ("-= 1", BinaryOp::Sub),
+            ("*= 1", BinaryOp::Mul),
+            ("/= 1", BinaryOp::Div),
+            ("%= 1", BinaryOp::Rem),
+        ] {
+            let program = parse_ok(&format!("fn main() {{ let mut x = 2; x {source}; }}"));
+            let Stmt::Expr(expr) = &only_fn(&program).body.statements[1] else {
+                panic!("expected expression statement");
+            };
+            let ExprKind::Block(block) = &expr.kind else {
+                panic!("expected desugared block");
+            };
+            let Stmt::Assign(assign) = &block.statements[1] else {
+                panic!("expected assignment");
+            };
+            assert!(
+                matches!(assign.value.kind, ExprKind::Binary { op, .. } if op == expected),
+                "{source:?} did not desugar to {expected:?}"
+            );
+        }
     }
 
     #[test]

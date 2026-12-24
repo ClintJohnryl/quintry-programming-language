@@ -147,6 +147,12 @@ pub struct Statement {
 #[derive(Clone, Debug)]
 pub enum StatementKind {
     Assign(Place, Rvalue),
+    /// Writes a printable scalar to standard output; `newline` selects
+    /// `println` over `print`.
+    Print {
+        value: Operand,
+        newline: bool,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -239,6 +245,10 @@ pub enum Rvalue {
     },
     /// Variant index of an enum place, as `Int`.
     Discriminant(Place),
+    /// One line from standard input, as `Text`.
+    Input,
+    /// Renders an `Int`/`Bool`/`Text` operand as `Text`.
+    ToText(Operand),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -459,6 +469,11 @@ impl MirProgram {
 
     pub fn statement_text(&self, statement: &Statement) -> String {
         match &statement.kind {
+            StatementKind::Print { value, newline } => format!(
+                "{}{}",
+                if *newline { "println " } else { "print " },
+                self.operand_text(value)
+            ),
             StatementKind::Assign(place, rvalue) => {
                 let value = match rvalue {
                     Rvalue::Use(operand) => self.operand_text(operand),
@@ -503,6 +518,8 @@ impl MirProgram {
                     Rvalue::Discriminant(place) => {
                         format!("discriminant {}", self.place_text(place))
                     }
+                    Rvalue::Input => "input()".to_string(),
+                    Rvalue::ToText(operand) => format!("to_string {}", self.operand_text(operand)),
                     Rvalue::Ref { mutable, place } => {
                         let marker = if *mutable { "&mut " } else { "&" };
                         format!("{marker}{}", self.place_text(place))

@@ -37,11 +37,12 @@ use crate::diag::{Diag, LineIndex, Span};
 use crate::hir::{
     DefId, DefInfo, DefKind, HirAssign, HirBlock, HirConst, HirEnum, HirExpr, HirExprKind,
     HirField, HirFieldInit, HirFn, HirItem, HirLet, HirMatchArm, HirModule, HirParam, HirPattern,
-    HirPatternKind, HirPlace, HirProgram, HirProjection, HirStmt, HirStruct, HirTheorem,
+    HirPatternKind, HirPlace, HirPrint, HirProgram, HirProjection, HirStmt, HirStruct, HirTheorem,
     HirTypeAlias, HirVariant, LocalId, LocalInfo, ModuleId, ParamId, ParamRef, Type,
 };
 
 use super::SemaDiagnostic;
+use super::contracts::{self, ContractObligation};
 use super::elaborate::TheoremCheck;
 use super::exhaustiveness::{CtorInfo, Pat, is_useful};
 use super::infer;
@@ -52,6 +53,8 @@ pub struct CheckOutput {
     pub diagnostics: Vec<SemaDiagnostic>,
     /// Per-theorem elaboration and verification results (consumed by QRE).
     pub theorems: Vec<TheoremCheck>,
+    /// Contract verification obligations (consumed by QRE).
+    pub contracts: Vec<ContractObligation>,
 }
 
 pub fn check(resolution: &Resolution, diagnostics: Vec<SemaDiagnostic>) -> CheckOutput {
@@ -72,9 +75,11 @@ pub fn check(resolution: &Resolution, diagnostics: Vec<SemaDiagnostic>) -> Check
             .map(|module| vec![None; module.program.items.len()])
             .collect(),
         theorems: Vec::new(),
+        contracts: Vec::new(),
     };
     checker.check_signatures();
     checker.check_bodies();
+    checker.check_call_sites();
     checker.finish()
 }
 
@@ -98,6 +103,8 @@ struct Checker<'a> {
     items: Vec<Vec<Option<HirItem>>>,
     /// Theorem elaboration results, in declaration order.
     theorems: Vec<TheoremCheck>,
+    /// Contract verification obligations, in declaration order.
+    contracts: Vec<ContractObligation>,
 }
 
 impl Checker<'_> {
@@ -127,6 +134,19 @@ impl Checker<'_> {
         self.diagnostics.push(SemaDiagnostic {
             module: self.module,
             diag: Diag::warning(code, span, message),
+        });
+    }
+
+    fn warning_with_note(
+        &mut self,
+        code: &'static str,
+        span: Span,
+        message: impl Into<String>,
+        note: impl Into<String>,
+    ) {
+        self.diagnostics.push(SemaDiagnostic {
+            module: self.module,
+            diag: Diag::warning(code, span, message).with_note(note),
         });
     }
 
@@ -604,15 +624,17 @@ impl Checker<'_> {
             });
         }
 
-        let requires = if let Some(expr) = &decl.requires {
+        let mut requires = Vec::new();
+        for expr in &decl.requires {
             let hir = self.check_expr(&mut ctx, expr);
             self.expect_type(&Type::Bool, &hir, "a `requires` clause must be `Bool`");
-            Some(hir)
-        } else {
-            None
-        };
+            self.check_contract_purity(&hir);
+            self.check_contract_shape(&hir);
+            requires.push(hir);
+        }
 
-        let ensures = if let Some(expr) = &decl.ensures {
+        let mut ensures = Vec::new();
+        for expr in &decl.ensures {
             ctx.push_scope();
             let result_local = ctx.push_local(LocalInfo {
                 name: "result".to_string(),
@@ -620,19 +642,20 @@ impl Checker<'_> {
                 mutable: false,
                 span: expr.span,
             });
+            // `result` shadows a parameter of the same name inside `ensures`.
             let _ = ctx.insert("result".to_string(), result_local);
             let hir = self.check_expr(&mut ctx, expr);
             self.expect_type(&Type::Bool, &hir, "an `ensures` clause must be `Bool`");
+            self.check_contract_purity(&hir);
+            self.check_contract_shape(&hir);
             ctx.pop_scope();
-            Some(hir)
-        } else {
-            None
-        };
+            ensures.push(hir);
+        }
 
         let body = self.check_block(&mut ctx, &decl.body);
         self.coerce(&ret, &body.ty, decl.body.span, "the function body");
 
-        HirFn {
+        let hir_fn = HirFn {
             def,
             name: decl.name.name.clone(),
             params: ctx.params,
@@ -642,6 +665,117 @@ impl Checker<'_> {
             body,
             locals: ctx.locals,
             span: decl.span,
+        };
+
+        // Contract obligations: QPT decides, QRE explains, never the reverse.
+        let obligations = contracts::check_function(&hir_fn, self.module, &self.resolution.defs);
+        for obligation in &obligations {
+            match obligation.status {
+                qpt::VerificationStatus::Verified => {}
+                qpt::VerificationStatus::Invalid => {
+                    // INVALID is only assigned when QPT accepted a refutation.
+                    let message = if obligation.refuted {
+                        "contract cannot hold: QPT proved the negation of `ensures` from the preconditions"
+                            .to_string()
+                    } else {
+                        "contract obligation is invalid without refutation evidence".to_string()
+                    };
+                    self.error("E1007", obligation.span, message);
+                }
+                qpt::VerificationStatus::Unproven => {
+                    // A rejected candidate proof is not a counterexample.
+                    match &obligation.kernel_error {
+                        Some(error) => self.warning_with_note(
+                            "W0302",
+                            obligation.span,
+                            "contract obligation could not be proven",
+                            format!(
+                                "QPT rejected the last candidate proof; this is not evidence of invalidity: {error}"
+                            ),
+                        ),
+                        None => self.warning(
+                            "W0302",
+                            obligation.span,
+                            "contract obligation could not be proven",
+                        ),
+                    }
+                }
+            }
+        }
+        self.contracts.extend(obligations);
+        hir_fn
+    }
+
+    /// Contracts are assertion expressions, not statements.
+    fn check_contract_shape(&mut self, expr: &HirExpr) {
+        if let Some(span) = contracts::unsupported_contract_form(expr) {
+            self.error(
+                "E1010",
+                span,
+                "this form is not supported in a contract expression; use a pure Boolean expression",
+            );
+        }
+    }
+
+    /// Verifies preconditions at every call to a contracted function.
+    fn check_call_sites(&mut self) {
+        let functions: Vec<(ModuleId, HirFn)> = self
+            .items
+            .iter()
+            .enumerate()
+            .flat_map(|(module, items)| {
+                items.iter().flatten().filter_map(move |item| match item {
+                    HirItem::Fn(function) => Some((ModuleId(module as u32), function.clone())),
+                    _ => None,
+                })
+            })
+            .collect();
+        if functions.is_empty() {
+            return;
+        }
+        let obligations = contracts::check_call_sites(&functions, self.resolution);
+        for obligation in &obligations {
+            let callee = obligation
+                .call_site
+                .as_ref()
+                .map(|call| call.callee.as_str())
+                .unwrap_or("?");
+            match obligation.status {
+                qpt::VerificationStatus::Verified => {}
+                qpt::VerificationStatus::Invalid => {
+                    let declaration = obligation
+                        .call_site
+                        .as_ref()
+                        .map(|call| call.contract_location.clone())
+                        .unwrap_or_default();
+                    self.error_with_note(
+                        "E1009",
+                        obligation.span,
+                        format!("call to `{callee}` does not satisfy its precondition"),
+                        format!("the precondition is declared at {declaration}"),
+                    );
+                }
+                qpt::VerificationStatus::Unproven => {
+                    self.warning_with_note(
+                        "W0303",
+                        obligation.span,
+                        format!("precondition of `{callee}` could not be verified at this call"),
+                        format!("required: `{}`", obligation.expression),
+                    );
+                }
+            }
+        }
+        self.contracts.extend(obligations);
+    }
+
+    /// Contracts are assertions: they may read state but not mutate it.
+    fn check_contract_purity(&mut self, expr: &HirExpr) {
+        if contracts::contains_mutation(expr) {
+            self.error(
+                "E1008",
+                expr.span,
+                "contract expressions must not mutate state (`&mut` or assignment)",
+            );
         }
     }
 
@@ -676,6 +810,24 @@ impl Checker<'_> {
                     if let Some(assign) = self.check_assign(ctx, assign) {
                         stmts.push(HirStmt::Assign(assign));
                     }
+                }
+                ast::Stmt::Print(print) => {
+                    let value = self.check_expr(ctx, &print.value);
+                    if !matches!(value.ty, Type::Int | Type::Bool | Type::Text | Type::Error) {
+                        self.error(
+                            "E0304",
+                            print.value.span,
+                            format!(
+                                "`print` supports `Int`, `Bool` and `Text`, found `{}`",
+                                value.ty
+                            ),
+                        );
+                    }
+                    stmts.push(HirStmt::Print(HirPrint {
+                        value,
+                        newline: print.newline,
+                        span: print.span,
+                    }));
                 }
                 ast::Stmt::Expr(expr) => stmts.push(HirStmt::Expr(self.check_expr(ctx, expr))),
             }
@@ -900,6 +1052,21 @@ impl Checker<'_> {
         match &expr.kind {
             ExprKind::Int { value } => self.expr(HirExprKind::Int(*value), Type::Int, span),
             ExprKind::Str { value } => self.expr(HirExprKind::Str(value.clone()), Type::Text, span),
+            ExprKind::Input => self.expr(HirExprKind::Input, Type::Text, span),
+            ExprKind::ToText(inner) => {
+                let inner = self.check_expr(ctx, inner);
+                if !matches!(inner.ty, Type::Int | Type::Bool | Type::Text | Type::Error) {
+                    self.error(
+                        "E0304",
+                        inner.span,
+                        format!(
+                            "`to_string` supports `Int`, `Bool` and `Text`, found `{}`",
+                            inner.ty
+                        ),
+                    );
+                }
+                self.expr(HirExprKind::ToText(Box::new(inner)), Type::Text, span)
+            }
             ExprKind::Bool { value } => self.expr(HirExprKind::Bool(*value), Type::Bool, span),
             ExprKind::Path(path) => self.check_path(ctx, path, span),
             ExprKind::Tuple(elems) => {
@@ -1047,6 +1214,56 @@ impl Checker<'_> {
                 self.expr(
                     HirExprKind::While {
                         cond: Box::new(cond),
+                        body,
+                    },
+                    Type::Unit,
+                    span,
+                )
+            }
+            ExprKind::For {
+                binding,
+                start,
+                end,
+                inclusive,
+                body,
+            } => {
+                // The bounds are checked before the binding comes into scope.
+                let start = self.check_expr(ctx, start);
+                let end = self.check_expr(ctx, end);
+                self.coerce(
+                    &Type::Int,
+                    &start.ty,
+                    start.span,
+                    "the start of a `for` range",
+                );
+                self.coerce(&Type::Int, &end.ty, end.span, "the end of a `for` range");
+                ctx.push_scope();
+                let local = ctx.push_local(LocalInfo {
+                    name: binding.name.clone(),
+                    ty: Type::Int,
+                    // The loop variable is a fresh immutable binding per
+                    // iteration; the increment is compiler-internal.
+                    mutable: false,
+                    span: binding.span,
+                });
+                let _ = ctx.insert(binding.name.clone(), local);
+                ctx.loop_depth += 1;
+                let body = self.check_block(ctx, body);
+                ctx.loop_depth -= 1;
+                ctx.pop_scope();
+                self.coerce(
+                    &Type::Unit,
+                    &body.ty,
+                    body.span,
+                    "the body of `for` must have type `Unit`",
+                );
+                self.expr(
+                    HirExprKind::For {
+                        local,
+                        name: binding.name.clone(),
+                        start: Box::new(start),
+                        end: Box::new(end),
+                        inclusive: *inclusive,
                         body,
                     },
                     Type::Unit,
@@ -1952,6 +2169,8 @@ impl Checker<'_> {
 
     fn check_binary(&mut self, op: BinaryOp, lhs: &HirExpr, rhs: &HirExpr, span: Span) -> Type {
         match op {
+            // `Text + Text` concatenates; other `+` operands are integers.
+            BinaryOp::Add if lhs.ty == Type::Text && rhs.ty == Type::Text => Type::Text,
             BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => {
                 self.require_int(lhs, op);
                 self.require_int(rhs, op);
@@ -1972,7 +2191,7 @@ impl Checker<'_> {
                         span,
                         format!("cannot compare `{}` with `{}`", lhs.ty, rhs.ty),
                     );
-                } else if !matches!(lhs.ty, Type::Int | Type::Bool) {
+                } else if !matches!(lhs.ty, Type::Int | Type::Bool | Type::Text) {
                     self.error(
                         "E0307",
                         span,
@@ -2104,6 +2323,7 @@ impl Checker<'_> {
             hir: HirProgram { modules, defs },
             diagnostics: self.diagnostics,
             theorems: self.theorems,
+            contracts: self.contracts,
         }
     }
 }
@@ -2358,6 +2578,144 @@ mod tests {
     }
 
     #[test]
+    fn text_operations_typecheck() {
+        assert_ok("fn main() -> Text { \"a\" + \"b\" }");
+        assert_ok("fn main() -> Bool { \"a\" == \"b\" }");
+        assert_ok("fn main() -> Bool { \"a\" != \"b\" }");
+        let out = analyze_one("fn main() -> Text { \"a\" + 1 }");
+        assert!(codes(&out).contains(&"E0307"));
+        let out = analyze_one("fn main() -> Bool { \"a\" == 1 }");
+        assert!(codes(&out).contains(&"E0307"));
+        let out = analyze_one("fn main() -> Bool { \"a\" < \"b\" }");
+        assert!(codes(&out).contains(&"E0307"));
+    }
+
+    #[test]
+    fn text_borrows_are_checked() {
+        assert_ok("fn take(t: &Text) -> Int { 1 } fn main() -> Int { let a = \"x\"; take(&a) }");
+        let out = analyze_one(
+            "fn take(t: &mut Text) -> Int { 1 } fn main() -> Int { let a = \"x\"; take(&mut a) }",
+        );
+        assert!(codes(&out).contains(&"E0910"));
+    }
+
+    #[test]
+    fn interpolation_and_to_string_typecheck() {
+        assert_ok("fn main() { let n = 3; println(\"n={n}\"); }");
+        assert_ok("fn main() { let s = to_string(true); let t = to_string(\"x\"); }");
+        let out = analyze_one("struct P { x: Int } fn main(p: P) { let s = to_string(p); }");
+        assert!(codes(&out).contains(&"E0304"), "{:?}", out.diagnostics);
+        let out = analyze_one("fn main() { println(\"{missing}\"); }");
+        assert!(codes(&out).contains(&"E0301"), "{:?}", out.diagnostics);
+    }
+
+    #[test]
+    fn input_is_text() {
+        assert_ok("fn main() -> Text { input() }");
+        assert_ok("fn main() { let name = input(); println(name); }");
+        let out = analyze_one("fn main() { let x: Int = input(); }");
+        assert!(codes(&out).contains(&"E0304"), "{:?}", out.diagnostics);
+    }
+
+    #[test]
+    fn print_accepts_printable_scalars() {
+        assert_ok("fn main() { print(1); println(true); print(\"text\"); }");
+        let out = analyze_one("struct P { x: Int } fn main() { print(P { x: 1 }); }");
+        assert!(codes(&out).contains(&"E0304"));
+    }
+
+    #[test]
+    fn for_bounds_must_be_int() {
+        let out = analyze_one("fn main() { for i in true..3 { }; }");
+        assert!(codes(&out).contains(&"E0304"));
+        let out = analyze_one("fn main() { for i in 0..false { }; }");
+        assert!(codes(&out).contains(&"E0304"));
+    }
+
+    #[test]
+    fn for_body_must_be_unit() {
+        let out = analyze_one("fn main() { for i in 0..3 { i } }");
+        assert!(codes(&out).contains(&"E0304"));
+    }
+
+    #[test]
+    fn for_binding_is_immutable_and_scoped() {
+        let out = analyze_one("fn main() { for i in 0..3 { i = 1; }; }");
+        assert!(codes(&out).contains(&"E0801"));
+        // The binding does not escape the loop.
+        let out = analyze_one("fn main() { for i in 0..3 { }; i }");
+        assert!(codes(&out).contains(&"E0301"));
+    }
+
+    #[test]
+    fn for_binding_is_not_in_scope_for_its_bounds() {
+        // The end bound `i` is the outer binding, not the loop variable.
+        let out = assert_ok(
+            "fn main() -> Int { let i = 5; let mut sum = 0; for i in 0..i { sum += i; }; sum }",
+        );
+        let for_expr = fn_item(&out)
+            .body
+            .stmts
+            .iter()
+            .find_map(|stmt| match stmt {
+                HirStmt::Expr(expr) if matches!(expr.kind, HirExprKind::For { .. }) => Some(expr),
+                _ => None,
+            })
+            .expect("for statement");
+        let HirExprKind::For { local, end, .. } = &for_expr.kind else {
+            unreachable!()
+        };
+        let HirExprKind::Local(end_local) = end.kind else {
+            panic!("expected the end bound to be a local");
+        };
+        assert_ne!(
+            end_local, *local,
+            "the end bound must not bind to the loop variable"
+        );
+    }
+
+    #[test]
+    fn for_body_allows_break_and_continue() {
+        assert_ok(
+            "fn main() { for i in 0..3 { if i == 1 { continue; }; if i == 2 { break; }; }; }",
+        );
+    }
+
+    #[test]
+    fn if_let_and_while_let_type_flow() {
+        assert_ok(
+            "enum O { S(Int), N } \
+             fn main(o: O) -> Int { if let O::S(x) = o { x } else { 0 } }",
+        );
+        assert_ok(
+            "enum O { S(Int), N } \
+             fn main() { let mut o = O::S(1); while let O::S(x) = o { o = O::N; }; }",
+        );
+    }
+
+    #[test]
+    fn if_let_binding_type_is_checked() {
+        let out = analyze_one(
+            "enum O { S(Int), N } \
+             fn main(o: O) -> Bool { if let O::S(x) = o { x } else { false } }",
+        );
+        assert!(codes(&out).contains(&"E0304"));
+    }
+
+    #[test]
+    fn compound_assignment_requires_a_mutable_place() {
+        let out = analyze_one("fn main() { let x = 1; x += 1; }");
+        assert!(codes(&out).contains(&"E0801"));
+        assert_ok("fn main() { let mut x = 1; x += 1; }");
+    }
+
+    #[test]
+    fn compound_assignment_is_int_only() {
+        let out = analyze_one("fn main() { let mut x = true; x += 1; }");
+        assert!(codes(&out).contains(&"E0304"));
+    }
+
+    #[test]
     fn struct_literal_checks_fields() {
         let out = analyze_one("struct P { x: Int } fn main() { let p = P { x: true }; }");
         assert!(codes(&out).contains(&"E0304"));
@@ -2425,7 +2783,349 @@ mod tests {
 
     #[test]
     fn contract_ensures_sees_result() {
-        assert_ok("fn f(x: Int) -> Int ensures result > x { x + 1 }");
+        // `result` resolves, but the arithmetic postcondition is beyond QPT's
+        // propositional logic, so it is honestly UNPROVEN.
+        let out = analyze_one("fn f(x: Int) -> Int ensures result > x { x + 1 }");
+        assert!(codes(&out).contains(&"W0302"), "{:?}", out.diagnostics);
+        assert_eq!(out.contracts.len(), 1);
+        assert_eq!(out.contracts[0].status, qpt::VerificationStatus::Unproven);
+    }
+
+    // -- contract obligations ---------------------------------------------------
+
+    fn contract_statuses(out: &SemaOutput) -> Vec<qpt::VerificationStatus> {
+        out.contracts.iter().map(|o| o.status).collect()
+    }
+
+    #[test]
+    fn contract_obligations_are_verified_by_qpt() {
+        let out = analyze_one("fn f(a: Bool) requires a ensures a { }");
+        assert!(!codes(&out).contains(&"W0302"), "{:?}", out.diagnostics);
+        assert!(!codes(&out).contains(&"E1007"), "{:?}", out.diagnostics);
+        assert_eq!(
+            contract_statuses(&out),
+            vec![qpt::VerificationStatus::Verified]
+        );
+        assert!(out.contracts[0].proof.is_some());
+    }
+
+    #[test]
+    fn contract_propositional_rules_are_used() {
+        for source in [
+            "fn f(a: Bool, b: Bool) requires a && b ensures a { }",
+            "fn f(a: Bool, b: Bool) requires a ensures a || b { }",
+            // Host implication is `!a || b` (there is no `->` on `Bool`).
+            "fn f(a: Bool, b: Bool) requires !a || b requires a ensures b { }",
+            // Inconsistent preconditions entail anything.
+            "fn f() requires false ensures false { }",
+        ] {
+            let out = analyze_one(source);
+            assert_eq!(
+                contract_statuses(&out),
+                vec![qpt::VerificationStatus::Verified],
+                "{source}: {:?}",
+                out.diagnostics
+            );
+        }
+    }
+
+    #[test]
+    fn contract_refutation_is_invalid() {
+        let out = analyze_one("fn f() ensures false { }");
+        assert_eq!(
+            contract_statuses(&out),
+            vec![qpt::VerificationStatus::Invalid]
+        );
+        assert!(
+            out.contracts[0].refuted,
+            "invalidity comes from a refutation"
+        );
+        assert!(codes(&out).contains(&"E1007"), "{:?}", out.diagnostics);
+    }
+
+    #[test]
+    fn contract_without_proof_is_unproven() {
+        let out = analyze_one("fn f(a: Bool, b: Bool) ensures b { }");
+        assert_eq!(
+            contract_statuses(&out),
+            vec![qpt::VerificationStatus::Unproven]
+        );
+        assert!(codes(&out).contains(&"W0302"), "{:?}", out.diagnostics);
+        assert!(out.contracts[0].countermodel.is_some());
+    }
+
+    #[test]
+    fn contract_atoms_respect_mutation() {
+        let mutated =
+            analyze_one("fn f(x: Int) -> Int requires x > 0 ensures x > 0 { x = x - 1; x }");
+        assert_eq!(
+            mutated.contracts[0].status,
+            qpt::VerificationStatus::Unproven
+        );
+
+        let stable = analyze_one("fn f(x: Int) -> Int requires x > 0 ensures x > 0 { x }");
+        assert_eq!(
+            stable.contracts[0].status,
+            qpt::VerificationStatus::Verified
+        );
+
+        // Mutation through a `&mut` parameter is not stable either.
+        let borrowed = analyze_one("fn f(r: &mut Int) requires *r > 0 ensures *r > 0 { *r = 5; }");
+        assert_eq!(
+            borrowed.contracts[0].status,
+            qpt::VerificationStatus::Unproven
+        );
+    }
+
+    #[test]
+    fn inconsistent_preconditions_are_flagged_as_vacuous() {
+        let out = analyze_one("fn f(a: Bool) requires a requires !a ensures a { }");
+        assert_eq!(out.contracts[0].status, qpt::VerificationStatus::Verified);
+        assert!(
+            out.contracts[0].vacuous,
+            "QPT proved ⊥ from the preconditions"
+        );
+        let out = analyze_one("fn f(a: Bool) requires a ensures a { }");
+        assert!(!out.contracts[0].vacuous);
+    }
+
+    #[test]
+    fn multiple_contracts_are_separate_obligations() {
+        let out =
+            analyze_one("fn f(a: Bool, b: Bool) requires a requires b ensures a ensures b { }");
+        assert_eq!(out.contracts.len(), 2);
+        assert!(
+            out.contracts
+                .iter()
+                .all(|o| o.status == qpt::VerificationStatus::Verified),
+            "{:?}",
+            out.diagnostics
+        );
+        assert_eq!(out.contracts[0].assumptions.len(), 2);
+    }
+
+    #[test]
+    fn contract_result_is_post_only() {
+        let out =
+            analyze_one("fn f(x: Int) -> Int requires result > 0 ensures result > x { x + 1 }");
+        assert!(codes(&out).contains(&"E0301"), "{:?}", out.diagnostics);
+    }
+
+    #[test]
+    fn contract_expressions_must_be_bool() {
+        let out = analyze_one("fn f() ensures 1 { }");
+        assert!(codes(&out).contains(&"E0304"), "{:?}", out.diagnostics);
+    }
+
+    #[test]
+    fn contract_expressions_must_not_mutate() {
+        let out = analyze_one("fn f(x: Int) requires { x = 1; true } { }");
+        assert!(codes(&out).contains(&"E1008"), "{:?}", out.diagnostics);
+        let out =
+            analyze_one("fn g(x: &mut Int) { } fn f(x: Int) requires { g(&mut x); true } { }");
+        assert!(codes(&out).contains(&"E1008"), "{:?}", out.diagnostics);
+    }
+
+    #[test]
+    fn generic_and_recursive_contracts() {
+        let generic = analyze_one("fn id<T>(a: Bool) -> Bool requires a ensures a { a }");
+        assert!(
+            contract_statuses(&generic)
+                .iter()
+                .all(|status| *status == qpt::VerificationStatus::Verified),
+            "{:?}",
+            generic.diagnostics
+        );
+        let recursive = analyze_one(
+            "fn count(n: Int, a: Bool) -> Int requires a ensures a { \
+                 if n > 0 { count(n - 1, a) } else { 0 } }",
+        );
+        assert!(
+            contract_statuses(&recursive)
+                .iter()
+                .all(|status| *status == qpt::VerificationStatus::Verified),
+            "{:?}",
+            recursive.diagnostics
+        );
+        // The recursive call's precondition is checked too.
+        assert!(
+            recursive
+                .contracts
+                .iter()
+                .any(|obligation| obligation.call_site.is_some())
+        );
+    }
+
+    // -- call-site preconditions ------------------------------------------------
+
+    fn first_call(out: &SemaOutput) -> &super::contracts::ContractObligation {
+        out.contracts
+            .iter()
+            .find(|obligation| obligation.call_site.is_some())
+            .expect("a call-site obligation")
+    }
+
+    #[test]
+    fn call_site_preconditions_use_branch_facts() {
+        let out = analyze_one(
+            "fn positive(value: Int) requires value > 0 { } \
+             fn main() { let x = 5; if x > 0 { positive(x); }; }",
+        );
+        let call = first_call(&out);
+        assert_eq!(
+            call.status,
+            qpt::VerificationStatus::Verified,
+            "{:?}",
+            out.diagnostics
+        );
+        assert_eq!(call.expression, "(x > 0)");
+    }
+
+    #[test]
+    fn call_site_facts_do_not_escape_branches() {
+        let out = analyze_one(
+            "fn positive(value: Int) requires value > 0 { } \
+             fn main() { let x = 5; if x > 0 { }; positive(x); }",
+        );
+        assert_eq!(first_call(&out).status, qpt::VerificationStatus::Unproven);
+    }
+
+    #[test]
+    fn call_site_facts_are_killed_by_mutation() {
+        for source in [
+            // Assignment.
+            "fn positive(value: Int) requires value > 0 { } \
+             fn main() { let mut x = 5; if x > 0 { x = -1; positive(x); }; }",
+            // Mutable borrow (the callee may mutate).
+            "fn reset(x: &mut Int) { } fn positive(value: Int) requires value > 0 { } \
+             fn main() { let mut x = 5; if x > 0 { reset(&mut x); positive(x); }; }",
+        ] {
+            let out = analyze_one(source);
+            assert_eq!(
+                first_call(&out).status,
+                qpt::VerificationStatus::Unproven,
+                "stale fact was used: {source}"
+            );
+        }
+    }
+
+    #[test]
+    fn call_site_refutation_is_invalid() {
+        let out = analyze_one(
+            "fn positive(value: Int) requires value > 0 { } \
+             fn main() { let x = 5; if x > 0 { } else { positive(x); }; }",
+        );
+        let call = first_call(&out);
+        assert_eq!(call.status, qpt::VerificationStatus::Invalid);
+        assert!(call.refuted);
+        assert!(codes(&out).contains(&"E1009"), "{:?}", out.diagnostics);
+    }
+
+    #[test]
+    fn call_site_obligations_cover_multiple_preconditions() {
+        let out = analyze_one(
+            "fn between(low: Int, high: Int) requires low < high requires low > 0 { } \
+             fn main() { let a = 1; let b = 2; if a < b { between(a, b); }; }",
+        );
+        let calls: Vec<_> = out
+            .contracts
+            .iter()
+            .filter(|obligation| obligation.call_site.is_some())
+            .collect();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].status, qpt::VerificationStatus::Verified);
+        assert_eq!(calls[1].status, qpt::VerificationStatus::Unproven);
+    }
+
+    #[test]
+    fn calls_without_contracts_generate_nothing() {
+        let out = analyze_one("fn plain(x: Int) -> Int { x } fn main() { plain(1); }");
+        assert!(out.contracts.is_empty());
+    }
+
+    #[test]
+    fn call_site_substitution_uses_caller_locals() {
+        let out = analyze_one(
+            "fn needs(v: Int) requires v > 0 { } \
+             fn main() { let x = 1; { let x = -1; needs(x); }; }",
+        );
+        let call = first_call(&out);
+        // The shadowed local is disambiguated, never the callee's `v`.
+        assert!(call.expression.contains("x#"), "{}", call.expression);
+        assert!(!call.expression.contains('v'), "{}", call.expression);
+    }
+
+    #[test]
+    fn generic_call_sites_are_checked() {
+        let out = analyze_one(
+            "fn needs<T>(v: Bool) requires v { } \
+             fn main() { let a = true; if a { needs::<Int>(a); }; }",
+        );
+        let call = first_call(&out);
+        assert_eq!(call.status, qpt::VerificationStatus::Verified);
+        assert!(
+            call.call_site
+                .as_ref()
+                .unwrap()
+                .callee
+                .contains("needs<Int>")
+        );
+    }
+
+    #[test]
+    fn nested_calls_are_each_checked() {
+        let out = analyze_one(
+            "fn pos(x: Int) -> Int requires x > 0 { x } \
+             fn main() { let x = 5; if x > 0 { pos(pos(x)); }; }",
+        );
+        assert_eq!(
+            out.contracts
+                .iter()
+                .filter(|obligation| obligation.call_site.is_some())
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn call_site_facts_inside_loops() {
+        let out = analyze_one(
+            "fn positive(value: Int) requires value > 0 { } \
+             fn main() { let x = 5; while x > 0 { positive(x); }; }",
+        );
+        assert_eq!(first_call(&out).status, qpt::VerificationStatus::Verified);
+    }
+
+    #[test]
+    fn constant_arguments_stay_unproven_without_arithmetic() {
+        // QPT has no arithmetic theory: even a satisfied constant predicate is
+        // not proven, and a violated one is not refuted. Never INVALID.
+        let out = analyze_one(
+            "fn positive(value: Int) requires value > 0 { } \
+             fn main() { positive(1); positive(-1); }",
+        );
+        let calls: Vec<_> = out
+            .contracts
+            .iter()
+            .filter(|obligation| obligation.call_site.is_some())
+            .collect();
+        assert_eq!(calls.len(), 2);
+        assert!(
+            calls
+                .iter()
+                .all(|obligation| obligation.status == qpt::VerificationStatus::Unproven)
+        );
+    }
+
+    #[test]
+    fn call_site_vacuous_preconditions() {
+        let out = analyze_one(
+            "fn positive(value: Int) requires value > 0 { } \
+             fn main(a: Bool) requires a requires !a { positive(0); }",
+        );
+        let call = first_call(&out);
+        assert_eq!(call.status, qpt::VerificationStatus::Verified);
+        assert!(call.vacuous);
     }
 
     // -- error recovery and unsupported constructs ------------------------------

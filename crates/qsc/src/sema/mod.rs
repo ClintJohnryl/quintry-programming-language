@@ -14,6 +14,7 @@
 //! The parser is not involved in any semantic decision; it only produced the
 //! AST consumed here.
 
+pub mod contracts;
 pub mod elaborate;
 pub mod exhaustiveness;
 pub mod infer;
@@ -46,6 +47,8 @@ pub struct SemaOutput {
     pub sources: Vec<String>,
     /// Per-theorem verification results (consumed by QRE).
     pub theorems: Vec<crate::sema::elaborate::TheoremCheck>,
+    /// Contract verification obligations (consumed by QRE).
+    pub contracts: Vec<crate::sema::contracts::ContractObligation>,
 }
 
 /// Runs the full semantic pipeline on `entry_path`.
@@ -63,5 +66,6 @@ pub fn analyze(entry_path: &Path, provider: &mut dyn SourceProvider) -> SemaOutp
         diagnostics: checked.diagnostics,
         sources,
         theorems: checked.theorems,
+        contracts: checked.contracts,
     }
 }

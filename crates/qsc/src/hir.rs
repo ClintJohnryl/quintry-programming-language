@@ -319,8 +319,10 @@ pub struct HirFn {
     pub name: String,
     pub params: Vec<HirParam>,
     pub ret: Type,
-    pub requires: Option<HirExpr>,
-    pub ensures: Option<HirExpr>,
+    /// Preconditions: all assumed at entry.
+    pub requires: Vec<HirExpr>,
+    /// Postconditions: each is a separate verification obligation.
+    pub ensures: Vec<HirExpr>,
     pub body: HirBlock,
     /// All locals of the function, params first.
     pub locals: Vec<LocalInfo>,
@@ -418,7 +420,16 @@ pub struct HirBlock {
 pub enum HirStmt {
     Let(HirLet),
     Assign(HirAssign),
+    Print(HirPrint),
     Expr(HirExpr),
+}
+
+/// `print(value);` / `println(value);`.
+#[derive(Clone, Debug)]
+pub struct HirPrint {
+    pub value: HirExpr,
+    pub newline: bool,
+    pub span: Span,
 }
 
 /// `place = value;` with a resolved destination place.
@@ -470,6 +481,10 @@ pub enum HirExprKind {
     Int(i64),
     Bool(bool),
     Str(String),
+    /// `input()`: one line from standard input, as `Text`.
+    Input,
+    /// `to_string(value)` / interpolation hole: render as `Text`.
+    ToText(Box<HirExpr>),
     Local(LocalId),
     Item {
         def: DefId,
@@ -502,6 +517,15 @@ pub enum HirExprKind {
     },
     While {
         cond: Box<HirExpr>,
+        body: HirBlock,
+    },
+    /// `for local in start..end { body }`; the end bound is evaluated once.
+    For {
+        local: LocalId,
+        name: String,
+        start: Box<HirExpr>,
+        end: Box<HirExpr>,
+        inclusive: bool,
         body: HirBlock,
     },
     Match {
@@ -705,12 +729,12 @@ fn write_fn(p: &mut Printer, item: &HirFn, depth: usize) {
     }
     p.close();
 
-    if let Some(requires) = &item.requires {
+    for requires in &item.requires {
         p.open(depth + 1, "requires", None);
         write_expr(p, requires, depth + 2);
         p.close();
     }
-    if let Some(ensures) = &item.ensures {
+    for ensures in &item.ensures {
         p.open(depth + 1, "ensures", None);
         write_expr(p, ensures, depth + 2);
         p.close();
@@ -824,6 +848,15 @@ fn write_block(p: &mut Printer, block: &HirBlock, depth: usize) {
                 p.close();
                 p.close();
             }
+            HirStmt::Print(stmt) => {
+                p.open(
+                    depth + 1,
+                    if stmt.newline { "println" } else { "print" },
+                    Some(stmt.span),
+                );
+                write_expr(p, &stmt.value, depth + 2);
+                p.close();
+            }
             HirStmt::Expr(expr) => {
                 p.open(depth + 1, "expr-stmt", None);
                 write_expr(p, expr, depth + 2);
@@ -846,6 +879,17 @@ fn write_expr(p: &mut Printer, expr: &HirExpr, depth: usize) {
             p.open(depth, "int", Some(expr.span));
             p.field_type("type", &expr.ty);
             p.field_raw("value", value);
+            p.close();
+        }
+        Input => {
+            p.open(depth, "input", Some(expr.span));
+            p.field_type("type", &expr.ty);
+            p.close();
+        }
+        ToText(inner) => {
+            p.open(depth, "to-text", Some(expr.span));
+            p.field_type("type", &expr.ty);
+            write_expr(p, inner, depth + 1);
             p.close();
         }
         Bool(value) => {
@@ -960,6 +1004,28 @@ fn write_expr(p: &mut Printer, expr: &HirExpr, depth: usize) {
             p.field_type("type", &expr.ty);
             p.open(depth + 1, "cond", None);
             write_expr(p, cond, depth + 2);
+            p.close();
+            write_block(p, body, depth + 1);
+            p.close();
+        }
+        For {
+            local,
+            name,
+            start,
+            end,
+            inclusive,
+            body,
+        } => {
+            p.open(depth, "for", Some(expr.span));
+            p.field_type("type", &expr.ty);
+            p.field_raw("local", local.0);
+            p.field_str("name", name);
+            p.field_raw("inclusive", inclusive);
+            p.open(depth + 1, "start", None);
+            write_expr(p, start, depth + 2);
+            p.close();
+            p.open(depth + 1, "end", None);
+            write_expr(p, end, depth + 2);
             p.close();
             write_block(p, body, depth + 1);
             p.close();

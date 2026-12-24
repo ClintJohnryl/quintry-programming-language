@@ -1,0 +1,10 @@
+[package]
+name = "quintry-rt"
+version = "1.0.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[lib]
+# The rlib is linked into the compiler (JIT runtime symbols); the staticlib is
+# shipped next to the compiler and linked into AOT executables.
+crate-type = ["rlib", "staticlib"]

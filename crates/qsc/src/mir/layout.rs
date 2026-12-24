@@ -67,7 +67,8 @@ fn layout_with(
         MirType::Int => Ok(Layout { size: 8, align: 8 }),
         MirType::Bool => Ok(Layout { size: 1, align: 1 }),
         MirType::Unit | MirType::Never => Ok(Layout { size: 0, align: 1 }),
-        MirType::Fn { .. } | MirType::Ref { .. } => Ok(Layout {
+        // `Text` is a pointer to a length-prefixed UTF-8 buffer.
+        MirType::Fn { .. } | MirType::Ref { .. } | MirType::Text => Ok(Layout {
             size: POINTER_SIZE,
             align: POINTER_SIZE,
         }),
@@ -79,7 +80,6 @@ fn layout_with(
                 AdtKind::Enum => enum_layout(program, *adt, visiting),
             }
         }
-        MirType::Text => Err(LayoutError::new("`Text` has no native representation yet")),
         MirType::Error => Err(LayoutError::new("cannot lay out an erroneous type")),
     };
     visiting.pop();
@@ -475,10 +475,15 @@ mod tests {
     }
 
     #[test]
-    fn text_has_no_layout() {
+    fn text_is_a_pointer() {
         let program = empty_program(Vec::new());
-        let error = layout_of(&program, &MirType::Text).unwrap_err();
-        assert!(error.message.contains("Text"), "{error}");
+        assert_eq!(
+            layout_of(&program, &MirType::Text).unwrap(),
+            Layout {
+                size: POINTER_SIZE,
+                align: POINTER_SIZE
+            }
+        );
     }
 
     #[test]

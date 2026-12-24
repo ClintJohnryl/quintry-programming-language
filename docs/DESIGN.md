@@ -194,7 +194,7 @@ Proof obligations:
 3. At every call `f(args)`: prove `f.requires[params := args]`; then assume `f.ensures` afterwards.
 4. Loops later: invariants required.
 
-A function is **VERIFIED** only when QPT has accepted a proof term for every obligation. Otherwise the status is **UNPROVEN**, or **INVALID** when a counterexample/disproof is found. The compiler's final word comes from the kernel, never from the AI.
+A function is **VERIFIED** only when QPT has accepted a proof term for every obligation. Otherwise the status is **UNPROVEN**, or **INVALID** when QPT has accepted a disproof/refutation. The compiler's final word comes from the kernel, never from the AI.
 
 Semantics note (the biggest caveat): verification is performed against the HIR-level semantics of expressions. Relating that to MIR and machine code is a compiler-correctness problem, tracked separately. Diagnostics must state what was actually verified and under which assumptions.
 
@@ -380,3 +380,251 @@ explained status is copied from the report. Suggestions are derived from
 structured errors, labeled "not verified", and never claim a repair is valid.
 `quintry check [--explain] <file>` exposes it on stderr; plain checking is
 unchanged.
+
+## 18. Ergonomic syntax (implemented)
+
+Surface sugar over existing constructs; no new runtime semantics.
+
+| Form | Desugars to | Where |
+| --- | --- | --- |
+| `for i in a..b { .. }` / `a..=b` | explicit MIR loop: end evaluated once, `continue` → increment | parser → HIR `For` → MIR CFG |
+| `loop { .. }` | `while true { .. }` | parser |
+| `if let P = e { A } else { B }` | `match e { P => A, _ => B }` | parser |
+| `while let P = e { B }` | `while true { match e { P => B, _ => break } }` | parser |
+| `place op= value;` | `{ let #tmp = value; place = place op #tmp; }` | parser |
+| `print(v);` / `println(v);` | MIR `Print` statement → runtime call | parser → HIR → MIR |
+
+Guarantees:
+
+- **Type safety:** `for` bounds must be `Int`; the loop binding is a fresh
+  immutable `Int`; `if let`/`while let` reuse match typing and exhaustiveness;
+  compound operators are `Int`-only and use normal place/mutability rules.
+- **Ownership:** no new ownership rules; desugared code is checked exactly
+  like handwritten code.
+- **Zero runtime cost:** none of these introduce allocation, dynamic
+  dispatch, iterator objects or extra calls. `for` is a branch, an add and a
+  jump; `if let` is a match; compound assignment is a copy and a binary op.
+  Differential interpreter/Cranelift tests cover the lowered forms.
+- **Diagnostics:** spans of user-written subexpressions are preserved; the
+  only synthesized nodes are the hidden counter/temporary, whose spans point
+  at the originating `for`/`op=` token.
+- **Verification:** QPT/QRE are untouched - proof blocks are parsed by the
+  same grammar and elaborated from the same trusted representations.
+
+`print`/`println` accept `Int` and `Bool` today; string output needs a native
+`Text` representation (ROADMAP S1). The interpreter and the native backend
+produce identical output.
+
+Deliberate non-goals (see GRAMMAR.md §12.5): no collection iteration (no
+collections or traits yet), no truthiness, no `++`/`--`, no first-class
+ranges. Python-inspired readability, Rust-style static semantics.
+
+## 19. Native Text (implemented)
+
+`Text` is an immutable UTF-8 string. It is a first-class value, not a
+byte buffer exposed to the language.
+
+### Representation
+
+Natively a `Text` is one machine word: a pointer to an 8-byte-aligned buffer.
+
+```text
+offset 0:  u64 little-endian payload length
+offset 8:  payload bytes (UTF-8)
+```
+
+The header makes `Text` a scalar for the ABI: it lives in an SSA variable or a
+stack slot, is passed and returned in a register, and can be embedded in
+aggregates (layout gives it pointer size and alignment). `main` may return
+`Text`; the driver reads it through the same header.
+
+### Ownership and memory management
+
+- `Text` is **not** `Copy`. Assignment, function arguments and returns
+  transfer ownership; use-after-move is rejected (`E0901`) exactly like any
+  other non-`Copy` value. `&Text` / `&mut Text` are ordinary borrows.
+- Read-only operations (`print`, `==`, `!=`, `+`) read their operands instead
+  of moving them: concatenation always allocates a fresh buffer, so consuming
+  the inputs would buy nothing.
+- Literals live in the JIT module's data section for the compiled program's
+  lifetime.
+- `Text + Text` produces a buffer owned by a thread-local arena. Individual
+  values are never freed, so double frees cannot happen; the arena is cleared
+  before the next run. Peak memory is bounded by one run's allocations. This
+  is a deliberate trade-off until the language has destructors/drop
+  elaboration, not a hidden leak claim.
+- No reference counting and no dynamic dispatch are involved.
+
+### Runtime ABI (internal, C ABI)
+
+| Function | Signature |
+| --- | --- |
+| `quintry_rt_print_text` | `(text: *const u8, newline: i64)` |
+| `quintry_rt_text_eq` | `(left: *const u8, right: *const u8) -> i64` |
+| `quintry_rt_text_concat` | `(left: *const u8, right: *const u8) -> *const u8` |
+
+The runtime is Rust code called through the C ABI. Reading a JIT-produced
+pointer is the only `unsafe` involved; its invariant (compiler-produced,
+live buffer) is documented in `codegen/runtime.rs`.
+
+### Interpreter and Cranelift
+
+The interpreter represents `Text` as `String` and uses the standard library
+for equality and concatenation. The Cranelift backend uses the pointer
+representation above and calls the runtime helpers for content equality and
+concatenation (pointer equality would be wrong). Differential tests require
+identical output bytes, return values and UTF-8 handling.
+
+### Current limitations
+
+No indexing, slicing, formatting/interpolation, `to_string`, ordering
+comparison, or text input; the arena does not reclaim mid-run. See ROADMAP
+R2/R3/R5/S2.
+
+## 20. Contracts and verification (R4, implemented)
+
+Contracts are host `Bool` expressions attached to a function:
+
+```q
+fn divide(a: Int, b: Int) -> Int
+    requires b != 0
+    ensures result * b + a % b == a
+{ a / b }
+```
+
+`requires` clauses are assumptions at entry; each `ensures` clause is a
+separate obligation. `result` is a post-state binding. Multiple clauses are
+conjunctive for `requires` and independent for `ensures`.
+
+### Obligation generation
+
+1. **Atom abstraction.** A contract expression becomes a `qpt::Prop`:
+   `&&`/`||`/`!`/`true`/`false` keep their structure; anything else is an atom
+   keyed by a fully parenthesized canonical rendering. `!=` is normalized to
+   `¬(==)`.
+2. **State-aware atom identity.** An atom occurrence is keyed by its text only
+   if every local it references is stable in the function: not assigned, not
+   mutably borrowed, not a `&mut` parameter, not possibly moved (non-`Copy`
+   type) and not `result`. Otherwise the key is prefixed `pre:` or `post:`.
+   This is the soundness guard: `requires x > 0` cannot prove `ensures x > 0`
+   when the body mutates `x`.
+3. **Proof search.** An untrusted deterministic prover (fuel and depth
+   bounded) composes kernel constructors: assumption, `⊤I`, `⊥E`, `∧I`, `∧E`,
+   `∨I`, `∨E`, `→I`, `→E`. It never invents rules and never returns a term
+   without the kernel checking it.
+4. **Kernel decision.** `qpt::verify` checks the proposed term. Accepted →
+   `VERIFIED`. A rejected candidate is **not** a counterexample: it is kept
+   for the explanation and the obligation stays `UNPROVEN`.
+5. **Refutation.** If the goal is not verified, the prover tries `¬goal`. A
+   kernel-accepted refutation means the postcondition cannot hold under the
+   preconditions → `INVALID` (recorded as `refuted`, with the refutation term).
+6. **Else** `UNPROVEN`, optionally with an explanatory atom-level countermodel
+   (never used to assign a status).
+
+### Status meanings
+
+| Status | Contract meaning | Compilation |
+| --- | --- | --- |
+| `VERIFIED` | QPT accepted a proof of `ensures` from `requires` | no diagnostic |
+| `INVALID` | QPT accepted a refutation of `ensures` from `requires` | error `E1007` |
+| `UNPROVEN` | no proof and no refutation were accepted (includes rejected candidates, exhausted search, unsupported logic) | warning `W0302` |
+
+An `UNPROVEN` contract is never treated as verified: it never enables anything
+and is always reported. The decision is a pure function of the two QPT
+outcomes; a rejected proof attempt never produces `INVALID`.
+
+### Authority boundaries
+
+- QPT is the only component that accepts a proof or refutation.
+- The prover and the countermodel finder are untrusted and live outside the
+  kernel.
+- QRE explains the recorded obligation (`qre::explain_contract`): it copies the
+  status, reports assumptions, goal, kernel error and countermodel, and offers
+  a suggestion explicitly labeled "not verified". It cannot authorize or
+  change anything.
+
+### Semantics and limitations
+
+- Contracts are assertions about state at entry/exit, not runtime checks.
+  There are no runtime contract checks (and none are claimed as verification).
+- Reasoning is propositional over opaque atoms: arithmetic facts such as
+  `result * b + a % b == a` stay unproven. The kernel has no equality theory,
+  quantifiers or induction.
+- Preconditions are assumed inside the callee and checked at direct calls
+  (R4.2); the check is structural and incomplete, so unproven calls warn
+  instead of passing silently.
+- Stability is conservative: a mutated local loses all pre/post bridging, so
+  many true contracts stay `UNPROVEN`. That is deliberate - an incorrect
+  `VERIFIED` would be worse.
+- An inconsistent `requires` (for example `a && !a`) makes every `ensures`
+  vacuously `VERIFIED` by ex falso. This is sound, but preconditions are not
+  checked for satisfiability; when QPT can prove `⊥` from the preconditions,
+  the obligation is marked `vacuous` and QRE says so.
+
+### Call-site preconditions (R4.2, implemented)
+
+Every call to a contracted function generates one obligation per `requires`
+clause. The callee's clause is substituted with the actual arguments over the
+real HIR (locals matched by identity, so shadowing and capture are impossible),
+then abstracted like a contract goal.
+
+Caller facts are tracked flow-sensitively over structured control flow:
+
+- `requires` clauses are facts at entry;
+- an `if` condition is a fact in the then branch, its negation in the else
+  branch; both are dropped after the `if` (only facts true on both paths
+  survive);
+- a `while` condition is a fact inside the body; only facts that survive one
+  iteration remain after it;
+- `for` and `match` keep facts that survive every path, dropping arm-local
+  bindings;
+- assigning a place, mutably borrowing a local, moving a non-`Copy` value or
+  passing a `&mut` reference kills every fact mentioning it. Facts are never
+  reused after a change.
+
+Atom identity uses unique local display names (`x#3` for shadowed names), so
+two different locals can never share an atom. A call-site obligation records the
+callee, clause index, call span, contract span/location, substituted
+expression, assumptions, kernel-accepted proof or refutation, and status.
+
+Limitations: path sensitivity is structural (no value tracking), pattern
+facts from `match` arms are not modeled, only direct calls through item paths
+are checked, and contracts inside contract expressions are not walked. `Text`
+arguments are treated as potentially moved. Constants are not evaluated:
+`positive(1)` is `UNPROVEN` because QPT has no arithmetic theory.
+
+## 21. Ahead-of-time compilation (implemented)
+
+`quintry build` reuses the exact CLIF translation of the JIT backend but
+targets a `cranelift-object` `ObjectModule`. Nothing about language semantics
+is duplicated: the interpreter, the JIT and the AOT object all consume the same
+validated MIR.
+
+- The object exports `quintry_main`, a C-ABI wrapper around the Quintry entry
+  point that prints a non-`Unit` return value exactly like `quintry run` and
+  returns 0.
+- A small Rust shim provides the real C `main` and exits with the wrapper's
+  code.
+- `rustc` performs the final link against the runtime archive
+  (`libquintry_rt.a` / `quintry_rt.lib`) shipped next to the compiler. This
+  keeps the CRT/libc details correct on every platform without hardcoding
+  linker arguments.
+
+Trade-offs: the link step needs a Rust toolchain of the target platform (a
+documented requirement, not a hidden one), and the runtime archive must be
+installed next to the compiler. Executables are standalone: they do not need
+the Quintry repository or compiler at runtime. Windows uses the static CRT.
+
+## 22. Program input (implemented)
+
+`input()` is a contextual builtin expression of type `Text`. It lowers to a
+MIR `Rvalue::Input`; the interpreter reads through `std::io::stdin` and the
+native backend calls `quintry_rt_input_text`, which copies the line into the
+Text arena. EOF yields empty text; a read error is reported through the
+runtime error channel. Both engines and AOT executables share the behavior.
+
+Interpolation and `to_string` share one `ToText` node (AST/HIR) lowering to a
+MIR `ToText` rvalue: the interpreter renders with `to_string`, the native
+backend calls `quintry_rt_int_to_text`/`quintry_rt_bool_to_text` (Text is the
+identity). Holes are desugared by the parser into concatenation, so no new
+runtime formatting machinery exists.

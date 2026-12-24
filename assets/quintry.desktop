@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Quintry
+Comment=The Quintry programming language compiler
+Exec=quintry %F
+Icon=quintry
+Terminal=true
+Categories=Development;Compiler;

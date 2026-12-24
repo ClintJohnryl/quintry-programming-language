@@ -309,7 +309,43 @@ impl Interpreter<'_> {
         function: &MirFn,
         statement: &super::Statement,
     ) -> Result<(), RuntimeError> {
-        let StatementKind::Assign(place, rvalue) = &statement.kind;
+        if let StatementKind::Print { value, newline } = &statement.kind {
+            let value = self.eval_operand(function, value, statement.span)?;
+            match value {
+                Value::Int(number) => {
+                    if *newline {
+                        println!("{number}");
+                    } else {
+                        print!("{number}");
+                    }
+                }
+                Value::Bool(flag) => {
+                    if *newline {
+                        println!("{flag}");
+                    } else {
+                        print!("{flag}");
+                    }
+                }
+                Value::Text(text) => {
+                    if *newline {
+                        println!("{text}");
+                    } else {
+                        print!("{text}");
+                    }
+                }
+                other => {
+                    return Err(RuntimeError::new(
+                        RuntimeErrorKind::InvalidInstruction(format!("cannot print `{other}`")),
+                        Some(function),
+                        Some(statement.span),
+                    ));
+                }
+            }
+            return Ok(());
+        }
+        let StatementKind::Assign(place, rvalue) = &statement.kind else {
+            unreachable!("print statements return above")
+        };
         if let Rvalue::Call { callee, args } = rvalue {
             let callee_value = self.eval_operand(function, callee, statement.span)?;
             let fn_id = match callee_value {
@@ -711,6 +747,40 @@ impl Interpreter<'_> {
                 })
             }
             Rvalue::Call { .. } => unreachable!("calls are handled in execute_statement"),
+            Rvalue::Input => {
+                let mut line = String::new();
+                match std::io::stdin().read_line(&mut line) {
+                    // EOF yields empty text; the newline is not part of it.
+                    Ok(_) => {
+                        while line.ends_with('\n') || line.ends_with('\r') {
+                            line.pop();
+                        }
+                        Ok(Value::Text(line))
+                    }
+                    Err(error) => Err(RuntimeError::new(
+                        RuntimeErrorKind::InvalidInstruction(format!("cannot read input: {error}")),
+                        Some(function),
+                        Some(span),
+                    )),
+                }
+            }
+            Rvalue::ToText(operand) => {
+                let value = self.eval_operand(function, operand, span)?;
+                Ok(match value {
+                    Value::Int(number) => Value::Text(number.to_string()),
+                    Value::Bool(flag) => Value::Text(flag.to_string()),
+                    Value::Text(text) => Value::Text(text),
+                    other => {
+                        return Err(RuntimeError::new(
+                            RuntimeErrorKind::InvalidInstruction(format!(
+                                "cannot render `{other}` as text"
+                            )),
+                            Some(function),
+                            Some(span),
+                        ));
+                    }
+                })
+            }
             Rvalue::Discriminant(place) => {
                 let value = self
                     .read_place(place)
@@ -857,10 +927,17 @@ fn eval_binary(op: BinOp, left: Value, right: Value) -> Result<Value, RuntimeErr
                     .ok_or(RuntimeErrorKind::Overflow)
             }
         }
+        (Add, Value::Text(a), Value::Text(b)) => {
+            let mut result = a;
+            result.push_str(&b);
+            Ok(Value::Text(result))
+        }
         (Eq, Value::Int(a), Value::Int(b)) => Ok(Value::Bool(a == b)),
         (Eq, Value::Bool(a), Value::Bool(b)) => Ok(Value::Bool(a == b)),
+        (Eq, Value::Text(a), Value::Text(b)) => Ok(Value::Bool(a == b)),
         (Ne, Value::Int(a), Value::Int(b)) => Ok(Value::Bool(a != b)),
         (Ne, Value::Bool(a), Value::Bool(b)) => Ok(Value::Bool(a != b)),
+        (Ne, Value::Text(a), Value::Text(b)) => Ok(Value::Bool(a != b)),
         (Lt, Value::Int(a), Value::Int(b)) => Ok(Value::Bool(a < b)),
         (Le, Value::Int(a), Value::Int(b)) => Ok(Value::Bool(a <= b)),
         (Gt, Value::Int(a), Value::Int(b)) => Ok(Value::Bool(a > b)),
@@ -1003,6 +1080,135 @@ mod tests {
             7
         );
         assert_eq!(int("fn main() -> Int { while false { }; 5 }"), 5);
+    }
+
+    #[test]
+    fn text_values() {
+        assert_eq!(
+            run("fn main() -> Text { \"héllo → 世界\" }").unwrap(),
+            Value::Text("héllo → 世界".to_string())
+        );
+        assert_eq!(
+            run("fn main() -> Text { \"\" }").unwrap(),
+            Value::Text(String::new())
+        );
+        assert_eq!(
+            run("fn identity(t: Text) -> Text { t } fn main() -> Text { identity(\"x\") }")
+                .unwrap(),
+            Value::Text("x".to_string())
+        );
+        assert_eq!(
+            run("fn main() -> Text { \"a\" + \"b\" + \"c\" }").unwrap(),
+            Value::Text("abc".to_string())
+        );
+    }
+
+    #[test]
+    fn text_equality() {
+        assert_eq!(
+            run("fn main() -> Bool { \"abc\" == \"abc\" }").unwrap(),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            run("fn main() -> Bool { \"abc\" != \"abd\" }").unwrap(),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            run("fn main() -> Bool { \"abc\" == \"abd\" }").unwrap(),
+            Value::Bool(false)
+        );
+    }
+
+    #[test]
+    fn text_moves_and_partial_moves() {
+        assert_eq!(
+            run("struct S { t: Text, n: Int } \
+                 fn main() -> Text { let s = S { t: \"payload\", n: 2 }; let n = s.n; s.t }")
+            .unwrap(),
+            Value::Text("payload".to_string())
+        );
+    }
+
+    #[test]
+    fn print_returns_unit_and_continues() {
+        assert_eq!(
+            run("fn main() -> Int { print(1); println(true); 7 }").unwrap(),
+            Value::Int(7)
+        );
+    }
+
+    #[test]
+    fn for_loop_ranges() {
+        assert_eq!(
+            int("fn main() -> Int { let mut sum = 0; for i in 0..5 { sum += i; }; sum }"),
+            10
+        );
+        assert_eq!(
+            int("fn main() -> Int { let mut sum = 0; for i in 0..=5 { sum += i; }; sum }"),
+            15
+        );
+        // Empty ranges run zero times.
+        assert_eq!(
+            int("fn main() -> Int { let mut sum = 0; for i in 3..3 { sum += i; }; sum }"),
+            0
+        );
+        // The end bound is evaluated exactly once.
+        assert_eq!(
+            int("fn main() -> Int { let mut n = 3; let mut count = 0; \
+                 for i in 0..n { n -= 1; count += 1; }; count }"),
+            3
+        );
+    }
+
+    #[test]
+    fn for_loop_at_int_max_does_not_overflow() {
+        // The last iteration must not increment past `Int::MAX`.
+        assert_eq!(
+            int("fn main() -> Int { let mut n = 0; \
+                 for i in 9223372036854775806..=9223372036854775807 { n += 1; }; n }"),
+            2
+        );
+    }
+
+    #[test]
+    fn for_loop_break_and_continue() {
+        assert_eq!(
+            int("fn main() -> Int { let mut sum = 0; \
+                 for i in 0..10 { if i == 2 { continue; }; if i == 5 { break; }; sum += i; }; sum }"),
+            8
+        );
+        // `continue` still runs the increment, so the loop terminates.
+        assert_eq!(
+            int("fn main() -> Int { for i in 0..3 { continue; }; 7 }"),
+            7
+        );
+    }
+
+    #[test]
+    fn loop_with_break() {
+        assert_eq!(
+            int("fn main() -> Int { let mut i = 0; loop { i += 1; if i == 3 { break; }; }; i }"),
+            3
+        );
+    }
+
+    #[test]
+    fn compound_assignment_operators() {
+        assert_eq!(
+            int("fn main() -> Int { let mut x = 10; x += 5; x -= 3; x *= 2; x /= 4; x %= 4; x }"),
+            2
+        );
+    }
+
+    #[test]
+    fn if_let_and_while_let() {
+        assert_eq!(
+            int("enum O { S(Int), N } \
+                 fn main() -> Int { let mut o = O::S(3); let mut total = 0; \
+                 while let O::S(n) = o { total += n; o = O::N; }; \
+                 if let O::S(n) = o { total += n; } else { total += 10; }; total }"),
+            13
+        );
     }
 
     #[test]

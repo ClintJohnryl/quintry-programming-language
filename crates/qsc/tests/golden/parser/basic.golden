@@ -26,18 +26,10 @@
               (int @9:16-9:18 value=10)))
           (then
             (block @9:19-11:6
-              (expr-stmt
-                (call @10:9-10:21
-                  (callee
-                    (path @10:9-10:14 name="print"))
-                  (args
-                    (path @10:15-10:20 name="total"))))))
+              (print @10:9-10:22
+                (path @10:15-10:20 name="total"))))
           (else
             (block @11:12-13:6
-              (expr-stmt
-                (call @12:9-12:17
-                  (callee
-                    (path @12:9-12:14 name="print"))
-                  (args
-                    (int @12:15-12:16 value=0)))))))))))
+              (print @12:9-12:18
+                (int @12:15-12:16 value=0)))))))))
 == diagnostics ==

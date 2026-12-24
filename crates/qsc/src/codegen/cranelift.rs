@@ -30,7 +30,7 @@
 //! results upward. The driver inspects the recorded error after `main`
 //! returns, which keeps error behavior identical to the interpreter's.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use cranelift_codegen::Context;
 use cranelift_codegen::ir::{
@@ -41,7 +41,7 @@ use cranelift_codegen::isa::CallConv;
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::{JITBuilder, JITModule};
-use cranelift_module::{FuncId, Linkage, Module, default_libcall_names};
+use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module, default_libcall_names};
 
 use crate::diag::Span;
 use crate::mir::interp::{RuntimeError, RuntimeErrorKind, Value as RuntimeValue};
@@ -89,11 +89,16 @@ impl CompiledProgram {
     /// interpreter are reported, so differential tests can compare them.
     pub fn run(&self) -> Result<RuntimeValue, RuntimeError> {
         runtime::clear_error();
+        // Dynamic Text of a previous run is no longer referenced.
+        runtime::clear_text_arena();
         let raw = trampoline::invoke(self.entry, self.entry_signature);
         let value = match raw {
             trampoline::RawValue::Unit => RuntimeValue::Unit,
             trampoline::RawValue::Int(value) => RuntimeValue::Int(value),
             trampoline::RawValue::Bool(value) => RuntimeValue::Bool(value),
+            trampoline::RawValue::Text(pointer) => {
+                RuntimeValue::Text(trampoline::text_to_string(pointer))
+            }
             trampoline::RawValue::Ptr(pointer) => {
                 let index = self
                     .function_addresses
@@ -126,6 +131,9 @@ impl CompiledProgram {
             runtime::ERROR_INVALID_INSTRUCTION => {
                 RuntimeErrorKind::InvalidInstruction("invalid downcast in native code".to_string())
             }
+            runtime::ERROR_INPUT => {
+                RuntimeErrorKind::InvalidInstruction("failed to read standard input".to_string())
+            }
             other => RuntimeErrorKind::InvalidInstruction(format!(
                 "unknown native runtime error code {other}"
             )),
@@ -146,6 +154,7 @@ enum EntrySignature {
     Unit,
     Int,
     Bool,
+    Text,
     Ptr,
 }
 
@@ -154,8 +163,9 @@ enum EntrySignature {
 // ---------------------------------------------------------------------------
 
 /// Invoking JIT-generated code has no safe Rust API. This module is the only
-/// place in the project allowed to use `unsafe`, and only for the function
-/// pointer transmute; every other module is `#![deny(unsafe_code)]`-checked.
+/// place in the compiler allowed to use `unsafe`, and only for the function
+/// pointer transmute and for reading a returned `Text` buffer; every other
+/// module is `#![deny(unsafe_code)]`-checked.
 #[allow(unsafe_code)]
 mod trampoline {
     use super::EntrySignature;
@@ -164,6 +174,7 @@ mod trampoline {
         Unit,
         Int(i64),
         Bool(bool),
+        Text(*const u8),
         Ptr(*const u8),
     }
 
@@ -193,6 +204,12 @@ mod trampoline {
                 let function: extern "C" fn() -> i8 = unsafe { std::mem::transmute(address) };
                 RawValue::Bool(function() != 0)
             }
+            EntrySignature::Text => {
+                // SAFETY: see the function documentation.
+                let function: extern "C" fn() -> *const u8 =
+                    unsafe { std::mem::transmute(address) };
+                RawValue::Text(function())
+            }
             EntrySignature::Ptr => {
                 // SAFETY: see the function documentation.
                 let function: extern "C" fn() -> *const u8 =
@@ -201,15 +218,33 @@ mod trampoline {
             }
         }
     }
+
+    /// Reads a `Text` returned by JIT code.
+    ///
+    /// The pointer points into the JIT module's data or the Text arena, both
+    /// of which outlive this call.
+    #[allow(unsafe_code)]
+    pub fn text_to_string(pointer: *const u8) -> String {
+        // SAFETY: the entry point returned a live Text buffer.
+        unsafe { super::runtime::text_to_string(pointer) }
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Backend
 // ---------------------------------------------------------------------------
 
-struct RuntimeFuncs {
-    error: FuncId,
-    pending: FuncId,
+pub(super) struct RuntimeFuncs {
+    pub(super) error: FuncId,
+    pub(super) pending: FuncId,
+    pub(super) print_int: FuncId,
+    pub(super) print_bool: FuncId,
+    pub(super) print_text: FuncId,
+    pub(super) text_eq: FuncId,
+    pub(super) text_concat: FuncId,
+    pub(super) input_text: FuncId,
+    pub(super) int_to_text: FuncId,
+    pub(super) bool_to_text: FuncId,
 }
 
 struct Backend {
@@ -220,6 +255,8 @@ struct Backend {
     func_ids: Vec<Option<FuncId>>,
     signatures: Vec<Option<Signature>>,
     runtime: RuntimeFuncs,
+    /// Interned `Text` literals, keyed by contents, in the JIT data section.
+    text_data: HashMap<String, DataId>,
     clif: String,
     errors: Vec<CodegenError>,
 }
@@ -250,22 +287,41 @@ impl Backend {
             "quintry_rt_pending_error",
             quintry_rt_pending_error as *const () as *const u8,
         );
+        jit_builder.symbol(
+            "quintry_rt_print_int",
+            runtime::quintry_rt_print_int as *const () as *const u8,
+        );
+        jit_builder.symbol(
+            "quintry_rt_print_bool",
+            runtime::quintry_rt_print_bool as *const () as *const u8,
+        );
+        jit_builder.symbol(
+            "quintry_rt_print_text",
+            runtime::quintry_rt_print_text as *const () as *const u8,
+        );
+        jit_builder.symbol(
+            "quintry_rt_text_eq",
+            runtime::quintry_rt_text_eq as *const () as *const u8,
+        );
+        jit_builder.symbol(
+            "quintry_rt_text_concat",
+            runtime::quintry_rt_text_concat as *const () as *const u8,
+        );
+        jit_builder.symbol(
+            "quintry_rt_input_text",
+            runtime::quintry_rt_input_text as *const () as *const u8,
+        );
+        jit_builder.symbol(
+            "quintry_rt_int_to_text",
+            runtime::quintry_rt_int_to_text as *const () as *const u8,
+        );
+        jit_builder.symbol(
+            "quintry_rt_bool_to_text",
+            runtime::quintry_rt_bool_to_text as *const () as *const u8,
+        );
         let mut module = JITModule::new(jit_builder);
 
-        let error = declare_runtime(
-            &mut module,
-            call_conv,
-            "quintry_rt_error",
-            &[types::I64, types::I64, types::I64, types::I64],
-            false,
-        )?;
-        let pending = declare_runtime(
-            &mut module,
-            call_conv,
-            "quintry_rt_pending_error",
-            &[],
-            true,
-        )?;
+        let runtime = declare_runtime_functions(&mut module, call_conv, pointer)?;
 
         Ok(Backend {
             module,
@@ -273,7 +329,8 @@ impl Backend {
             call_conv,
             func_ids: Vec::new(),
             signatures: Vec::new(),
-            runtime: RuntimeFuncs { error, pending },
+            runtime,
+            text_data: HashMap::new(),
             clif: String::new(),
             errors: Vec::new(),
         })
@@ -326,6 +383,7 @@ impl Backend {
             MirType::Int => EntrySignature::Int,
             MirType::Bool => EntrySignature::Bool,
             MirType::Unit | MirType::Never => EntrySignature::Unit,
+            MirType::Text => EntrySignature::Text,
             MirType::Fn { .. } => EntrySignature::Ptr,
             _ => {
                 return CompileOutput {
@@ -443,6 +501,7 @@ impl Backend {
                 &self.runtime,
                 self.pointer,
                 self.call_conv,
+                &mut self.text_data,
             );
             self.errors.extend(errors);
             let clif = format!("; fn {index}\n{ctx_func_text}\n", ctx_func_text = ctx.func);
@@ -460,19 +519,19 @@ impl Backend {
     }
 }
 
-fn declare_runtime(
-    module: &mut JITModule,
+pub(super) fn declare_runtime(
+    module: &mut dyn Module,
     call_conv: CallConv,
     name: &str,
     params: &[Type],
-    returns_i64: bool,
+    returns: Option<Type>,
 ) -> Result<FuncId, CodegenError> {
     let mut signature = Signature::new(call_conv);
     for param in params {
         signature.params.push(AbiParam::new(*param));
     }
-    if returns_i64 {
-        signature.returns.push(AbiParam::new(types::I64));
+    if let Some(returns) = returns {
+        signature.returns.push(AbiParam::new(returns));
     }
     module
         .declare_function(name, Linkage::Import, &signature)
@@ -484,12 +543,103 @@ fn declare_runtime(
         })
 }
 
+/// Declares every runtime function generated code may call. Shared by the JIT
+/// backend (symbols from this process) and the AOT backend (resolved at link).
+pub(super) fn declare_runtime_functions(
+    module: &mut dyn Module,
+    call_conv: CallConv,
+    pointer: Type,
+) -> Result<RuntimeFuncs, CodegenError> {
+    let error = declare_runtime(
+        module,
+        call_conv,
+        "quintry_rt_error",
+        &[types::I64, types::I64, types::I64, types::I64],
+        None,
+    )?;
+    let pending = declare_runtime(
+        module,
+        call_conv,
+        "quintry_rt_pending_error",
+        &[],
+        Some(types::I64),
+    )?;
+    let print_int = declare_runtime(
+        module,
+        call_conv,
+        "quintry_rt_print_int",
+        &[types::I64, types::I64],
+        None,
+    )?;
+    let print_bool = declare_runtime(
+        module,
+        call_conv,
+        "quintry_rt_print_bool",
+        &[types::I64, types::I64],
+        None,
+    )?;
+    let print_text = declare_runtime(
+        module,
+        call_conv,
+        "quintry_rt_print_text",
+        &[pointer, types::I64],
+        None,
+    )?;
+    let text_eq = declare_runtime(
+        module,
+        call_conv,
+        "quintry_rt_text_eq",
+        &[pointer, pointer],
+        Some(types::I64),
+    )?;
+    let text_concat = declare_runtime(
+        module,
+        call_conv,
+        "quintry_rt_text_concat",
+        &[pointer, pointer],
+        Some(pointer),
+    )?;
+    let input_text = declare_runtime(
+        module,
+        call_conv,
+        "quintry_rt_input_text",
+        &[],
+        Some(pointer),
+    )?;
+    let int_to_text = declare_runtime(
+        module,
+        call_conv,
+        "quintry_rt_int_to_text",
+        &[types::I64],
+        Some(pointer),
+    )?;
+    let bool_to_text = declare_runtime(
+        module,
+        call_conv,
+        "quintry_rt_bool_to_text",
+        &[types::I64],
+        Some(pointer),
+    )?;
+    Ok(RuntimeFuncs {
+        error,
+        pending,
+        print_int,
+        print_bool,
+        print_text,
+        text_eq,
+        text_concat,
+        input_text,
+        int_to_text,
+        bool_to_text,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Type mapping and signatures
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, PartialEq, Eq, Debug)]
-enum AbiType {
+pub(super) enum AbiType {
     /// Passed directly in a register (or as an SSA value).
     Scalar(Type),
     /// Passed indirectly: by pointer as an argument, through `sret` as a
@@ -512,20 +662,21 @@ fn borrowed_locals(function: &MirFn) -> HashSet<LocalId> {
     locals
 }
 
-fn abi_type(program: &MirProgram, pointer: Type, ty: &MirType) -> Result<AbiType, CodegenError> {
+pub(super) fn abi_type(
+    program: &MirProgram,
+    pointer: Type,
+    ty: &MirType,
+) -> Result<AbiType, CodegenError> {
     match ty {
         MirType::Int => Ok(AbiType::Scalar(types::I64)),
         MirType::Bool => Ok(AbiType::Scalar(types::I8)),
         MirType::Unit | MirType::Never => Ok(AbiType::Nothing),
         // References are opaque pointers until borrow checking defines more.
-        MirType::Fn { .. } | MirType::Ref { .. } => Ok(AbiType::Scalar(pointer)),
+        // `Text` is a pointer to a length-prefixed UTF-8 buffer.
+        MirType::Fn { .. } | MirType::Ref { .. } | MirType::Text => Ok(AbiType::Scalar(pointer)),
         MirType::Tuple(_) | MirType::Adt(_) => layout::layout_of(program, ty)
             .map(AbiType::Aggregate)
             .map_err(|error| CodegenError::new(None, error.message)),
-        MirType::Text => Err(CodegenError::new(
-            None,
-            "`Text` is not supported by the Cranelift backend yet",
-        )),
         MirType::Error => Err(CodegenError::new(
             None,
             "cannot generate code for an erroneous type",
@@ -533,7 +684,7 @@ fn abi_type(program: &MirProgram, pointer: Type, ty: &MirType) -> Result<AbiType
     }
 }
 
-fn abi_signature(
+pub(super) fn abi_signature(
     program: &MirProgram,
     call_conv: CallConv,
     pointer: Type,
@@ -564,8 +715,8 @@ fn abi_signature(
 // ---------------------------------------------------------------------------
 
 #[allow(clippy::too_many_arguments)]
-fn translate_function(
-    module: &mut JITModule,
+pub(super) fn translate_function(
+    module: &mut dyn Module,
     ctx: &mut Context,
     builder_ctx: &mut FunctionBuilderContext,
     program: &MirProgram,
@@ -574,6 +725,7 @@ fn translate_function(
     runtime: &RuntimeFuncs,
     pointer: Type,
     call_conv: CallConv,
+    text_data: &mut HashMap<String, DataId>,
 ) -> Vec<CodegenError> {
     let function = &program.functions[fn_id.0 as usize];
     let mut builder = FunctionBuilder::new(&mut ctx.func, builder_ctx);
@@ -588,6 +740,7 @@ fn translate_function(
         runtime,
         pointer,
         call_conv,
+        text_data,
         blocks: Vec::new(),
         storage: Vec::new(),
         error_return,
@@ -597,7 +750,7 @@ fn translate_function(
 }
 
 struct Translation<'a, 'b, 'c> {
-    module: &'a mut JITModule,
+    module: &'a mut dyn Module,
     builder: FunctionBuilder<'b>,
     program: &'c MirProgram,
     function: &'c MirFn,
@@ -606,6 +759,7 @@ struct Translation<'a, 'b, 'c> {
     runtime: &'c RuntimeFuncs,
     pointer: Type,
     call_conv: CallConv,
+    text_data: &'a mut HashMap<String, DataId>,
     blocks: Vec<Block>,
     storage: Vec<LocalStorage>,
     error_return: Block,
@@ -801,8 +955,39 @@ impl Translation<'_, '_, '_> {
     }
 
     fn translate_statement(&mut self, statement: &Statement) {
-        let StatementKind::Assign(place, rvalue) = &statement.kind;
         let span = statement.span;
+        if let StatementKind::Print { value, newline } = &statement.kind {
+            let Some(rendered) = self.operand(value, span) else {
+                return;
+            };
+            let (function, rendered) = match self.operand_type(value) {
+                Some(MirType::Int) => (self.runtime.print_int, rendered),
+                // `Bool` is an `i8` in the backend; the runtime takes `i64`.
+                Some(MirType::Bool) => (
+                    self.runtime.print_bool,
+                    self.builder.ins().uextend(types::I64, rendered),
+                ),
+                Some(MirType::Text) => (self.runtime.print_text, rendered),
+                Some(MirType::Error) | None => return,
+                Some(other) => {
+                    let text = self.program.type_text(&other);
+                    self.errors.push(CodegenError::unsupported(
+                        span,
+                        format!("`print` does not support `{text}` natively yet"),
+                    ));
+                    return;
+                }
+            };
+            let newline = self.builder.ins().iconst(types::I64, i64::from(*newline));
+            let func = self
+                .module
+                .declare_func_in_func(function, self.builder.func);
+            self.builder.ins().call(func, &[rendered, newline]);
+            return;
+        }
+        let StatementKind::Assign(place, rvalue) = &statement.kind else {
+            unreachable!("print statements return above")
+        };
         match rvalue {
             Rvalue::Use(operand) => {
                 if let Some(value) = self.operand(operand, span) {
@@ -814,6 +999,13 @@ impl Translation<'_, '_, '_> {
                 else {
                     return;
                 };
+                // `Text` needs runtime helpers (content equality, allocation).
+                if matches!(self.operand_type(lhs), Some(MirType::Text)) {
+                    if let Some(value) = self.text_binary(*op, left, right) {
+                        self.assign(place, value, span);
+                    }
+                    return;
+                }
                 if let Some(value) = self.binary(*op, left, right, span) {
                     self.assign(place, value, span);
                 }
@@ -828,6 +1020,49 @@ impl Translation<'_, '_, '_> {
             }
             Rvalue::Aggregate(kind, operands) => {
                 self.translate_aggregate(place, kind, operands, span);
+            }
+            Rvalue::Input => {
+                let function = self
+                    .module
+                    .declare_func_in_func(self.runtime.input_text, self.builder.func);
+                let call = self.builder.ins().call(function, &[]);
+                let result = self.builder.inst_results(call)[0];
+                self.assign(place, result, span);
+                self.guard_pending_error();
+            }
+            Rvalue::ToText(operand) => {
+                let Some(value) = self.operand(operand, span) else {
+                    return;
+                };
+                match self.operand_type(operand) {
+                    // Text is already text: the identity rendering.
+                    Some(MirType::Text) => self.assign(place, value, span),
+                    Some(MirType::Int) => {
+                        let function = self
+                            .module
+                            .declare_func_in_func(self.runtime.int_to_text, self.builder.func);
+                        let call = self.builder.ins().call(function, &[value]);
+                        let result = self.builder.inst_results(call)[0];
+                        self.assign(place, result, span);
+                    }
+                    Some(MirType::Bool) => {
+                        let wide = self.builder.ins().uextend(types::I64, value);
+                        let function = self
+                            .module
+                            .declare_func_in_func(self.runtime.bool_to_text, self.builder.func);
+                        let call = self.builder.ins().call(function, &[wide]);
+                        let result = self.builder.inst_results(call)[0];
+                        self.assign(place, result, span);
+                    }
+                    Some(MirType::Error) | None => {}
+                    Some(other) => {
+                        let text = self.program.type_text(&other);
+                        self.errors.push(CodegenError::unsupported(
+                            span,
+                            format!("`to_string` does not support `{text}` natively yet"),
+                        ));
+                    }
+                }
             }
             Rvalue::Discriminant(inner) => {
                 if let Some((address, _)) = self.place_address(inner, span) {
@@ -1381,13 +1616,7 @@ impl Translation<'_, '_, '_> {
                     .iconst(types::I8, i64::from(*value as u8)),
             ),
             ConstValue::Unit => None,
-            ConstValue::Text(_) => {
-                self.error(
-                    span,
-                    "`Text` values are not supported by the Cranelift backend yet",
-                );
-                None
-            }
+            ConstValue::Text(text) => self.text_literal(text, span),
             ConstValue::Fn(id) => {
                 let Some(Some(func_id)) = self.func_ids.get(id.0 as usize).copied() else {
                     self.internal_error(format!("function {} does not exist", id.0));
@@ -1395,6 +1624,71 @@ impl Translation<'_, '_, '_> {
                 };
                 let func_ref = self.module.declare_func_in_func(func_id, self.builder.func);
                 Some(self.builder.ins().func_addr(self.pointer, func_ref))
+            }
+        }
+    }
+
+    /// Interns a `Text` literal in the JIT data section (header + UTF-8 bytes)
+    /// and returns its address.
+    fn text_literal(&mut self, text: &str, span: Span) -> Option<Value> {
+        if let Some(data) = self.text_data.get(text).copied() {
+            let value = self.module.declare_data_in_func(data, self.builder.func);
+            return Some(self.builder.ins().symbol_value(self.pointer, value));
+        }
+        let name = format!("quintry_text_{}", self.text_data.len());
+        let data = match self
+            .module
+            .declare_data(&name, Linkage::Local, false, false)
+        {
+            Ok(data) => data,
+            Err(error) => {
+                self.error(span, format!("cannot declare text data: {error}"));
+                return None;
+            }
+        };
+        let mut bytes = Vec::with_capacity(runtime::TEXT_HEADER_SIZE + text.len());
+        bytes.extend_from_slice(&(text.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(text.as_bytes());
+        let mut description = DataDescription::new();
+        description.define(bytes.into_boxed_slice());
+        description.set_align(8);
+        if let Err(error) = self.module.define_data(data, &description) {
+            self.error(span, format!("cannot define text data: {error}"));
+            return None;
+        }
+        self.text_data.insert(text.to_string(), data);
+        let value = self.module.declare_data_in_func(data, self.builder.func);
+        Some(self.builder.ins().symbol_value(self.pointer, value))
+    }
+
+    /// `Text` operations that cannot be a plain machine instruction:
+    /// concatenation allocates, equality compares contents.
+    fn text_binary(&mut self, op: BinOp, left: Value, right: Value) -> Option<Value> {
+        match op {
+            BinOp::Add => {
+                let function = self
+                    .module
+                    .declare_func_in_func(self.runtime.text_concat, self.builder.func);
+                let call = self.builder.ins().call(function, &[left, right]);
+                self.builder.inst_results(call).first().copied()
+            }
+            BinOp::Eq | BinOp::Ne => {
+                let function = self
+                    .module
+                    .declare_func_in_func(self.runtime.text_eq, self.builder.func);
+                let call = self.builder.ins().call(function, &[left, right]);
+                let result = self.builder.inst_results(call)[0];
+                let compared = self.builder.ins().ireduce(types::I8, result);
+                if op == BinOp::Ne {
+                    let one = self.builder.ins().iconst(types::I8, 1);
+                    Some(self.builder.ins().bxor(compared, one))
+                } else {
+                    Some(compared)
+                }
+            }
+            _ => {
+                self.internal_error(format!("`{}` is not a Text operation", op.symbol()));
+                None
             }
         }
     }
@@ -1722,6 +2016,34 @@ mod tests {
     }
 
     #[test]
+    fn ergonomic_syntax_agrees() {
+        for source in [
+            "fn main() -> Int { let mut sum = 0; for i in 0..5 { sum += i; }; sum }",
+            "fn main() -> Int { let mut sum = 0; for i in 0..=5 { sum += i; }; sum }",
+            "fn main() -> Int { let mut n = 0; \
+             for i in 9223372036854775806..=9223372036854775807 { n += 1; }; n }",
+            "fn main() -> Int { let mut sum = 0; for i in 3..3 { sum += i; }; sum }",
+            "fn main() -> Int { let mut sum = 0; \
+             for i in 0..10 { if i == 2 { continue; }; if i == 5 { break; }; sum += i; }; sum }",
+            "fn main() -> Int { let mut n = 3; let mut count = 0; \
+             for i in 0..n { n -= 1; count += 1; }; count }",
+            "fn main() -> Int { let mut i = 0; loop { i += 1; if i == 3 { break; }; }; i }",
+            "fn main() -> Int { let mut x = 10; x += 5; x -= 3; x *= 2; x /= 4; x %= 4; x }",
+            "enum O { S(Int), N } fn main() -> Int { let mut o = O::S(3); let mut total = 0; \
+             while let O::S(n) = o { total += n; o = O::N; }; \
+             if let O::S(n) = o { total += n; } else { total += 10; }; total }",
+            // `continue` binds to the inner loop only.
+            "fn main() -> Int { let mut sum = 0; for i in 0..3 { \
+             for j in 0..3 { if j == 1 { continue; }; sum += i * 10 + j; }; }; sum }",
+            // `for` survives monomorphization.
+            "fn sum_to<T>(n: Int) -> Int { let mut sum = 0; \
+             for i in 0..n { sum += i; }; sum } fn main() -> Int { sum_to::<Bool>(5) }",
+        ] {
+            assert_agree(source);
+        }
+    }
+
+    #[test]
     fn consts_and_fn_values_agree() {
         assert_agree("const A: Int = 5; fn main() -> Int { A + 1 }");
         assert_agree(
@@ -1838,16 +2160,15 @@ mod tests {
     }
 
     #[test]
-    fn text_is_rejected() {
-        let output = compile_source("fn main() -> Text { \"hi\" }");
-        match output.result {
-            Ok(_) => panic!("Text must be rejected by the Cranelift backend"),
-            Err(errors) => assert!(
-                errors
-                    .iter()
-                    .any(|error| error.message.contains("not supported")),
-                "{errors:?}"
-            ),
+    fn text_values_agree() {
+        for source in [
+            "fn main() -> Text { \"hi\" }",
+            // UTF-8 content survives the round trip.
+            "fn main() -> Text { \"héllo → 世界\" }",
+            // Empty text has a zero-length payload.
+            "fn main() -> Text { \"\" }",
+        ] {
+            assert_agree(source);
         }
     }
 
@@ -1996,16 +2317,30 @@ mod tests {
     }
 
     #[test]
-    fn aggregate_with_text_is_rejected() {
-        let output = compile_source("struct S { t: Text } fn main() { let s = S { t: \"x\" }; }");
-        match output.result {
-            Ok(_) => panic!("Text inside an aggregate must be rejected natively"),
-            Err(errors) => assert!(
-                errors.iter().any(|error| error.message.contains("Text")
-                    || error.message.contains("native representation")),
-                "{errors:?}"
-            ),
+    fn text_operations_agree() {
+        for source in [
+            "fn main() -> Text { \"a\" + \"b\" + \"c\" }",
+            "fn main() -> Bool { \"abc\" == \"abc\" && \"abc\" != \"abd\" }",
+            "fn identity(t: Text) -> Text { t } fn main() -> Text { identity(\"x\") }",
+            "fn take(t: &Text) -> Int { 1 } \
+             fn main() -> Int { let a = \"x\"; take(&a) + take(&a) }",
+            "fn main() -> Bool { let a = \"x\"; let b = \"y\"; (a + b) == \"xy\" }",
+            "fn main() -> Text { let empty = \"\"; empty + \"z\" }",
+        ] {
+            assert_agree(source);
         }
+    }
+
+    #[test]
+    fn aggregate_with_text_agrees() {
+        assert_agree(
+            "struct S { t: Text, n: Int } \
+             fn main() -> Text { let s = S { t: \"x\", n: 2 }; s.t }",
+        );
+        assert_agree(
+            "enum E { A(Text), B } \
+             fn main() -> Text { match E::A(\"payload\") { E::A(t) => t, E::B => \"none\" } }",
+        );
     }
 
     #[test]
